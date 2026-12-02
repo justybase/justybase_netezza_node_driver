@@ -172,7 +172,11 @@ class Handshake {
 
     async connHandshakeNegotiate(): Promise<boolean> {
         let version: number = ProtocolVersion.CP_VERSION_6;
-        while (true) {
+        // A peer that keeps answering 'M' with an unknown version byte made this
+        // loop run forever. There are only a handful of real versions, so a
+        // small cap turns that into a deterministic handshake failure.
+        const MAX_NEGOTIATION_ROUNDS = 8;
+        for (let round = 0; round < MAX_NEGOTIATION_ROUNDS; round++) {
             debug(`Sending version: ${version}`);
 
             PGUtil.writeInt32(this._stream, 8);
@@ -193,12 +197,18 @@ class Handshake {
                 else if (verChar === '3') version = ProtocolVersion.CP_VERSION_3;
                 else if (verChar === '4') version = ProtocolVersion.CP_VERSION_4;
                 else if (verChar === '5') version = ProtocolVersion.CP_VERSION_5;
+                else {
+                    debug(`Unsupported version byte in negotiation: ${verChar}`);
+                    return false;
+                }
             } else if (beresp === BackendMessageCode.ErrorResponse) {
                 return this._throwHandshakeErrorResponse('handshakeNegotiationError');
             } else {
                 return false;
             }
         }
+        debug('Handshake negotiation did not settle within the allowed rounds');
+        return false;
     }
 
     async connSendHandshakeInfo(database: string, user: string): Promise<boolean> {

@@ -294,10 +294,14 @@ export class NzMetadata {
     async getColumns(table: string, schema?: string): Promise<NzColumnInfo[]> {
         const target = normalizeObjectName(table, schema);
         let sql =
-            'SELECT attname, attnum, format_type, attnotnull, objid FROM _v_relation_column WHERE name = ' +
+            'SELECT schema, attname, attnum, format_type, attnotnull, objid FROM _v_relation_column WHERE name = ' +
             escapeLiteral(target.name);
         if (target.schema !== null) sql += ' AND schema = ' + escapeLiteral(target.schema);
-        return (await this.rows(sql + ' ORDER BY attnum')).map((row) => ({
+        const rows = await this.rows(sql + ' ORDER BY attnum');
+        // An unqualified name that matches objects in several schemas must fail
+        // loudly instead of returning a merged, silently wrong column list.
+        if (target.schema === null) requireUniqueSchema(rows, target.name);
+        return rows.map((row) => ({
             name: text(row, 'attname'),
             ordinal: number(row, 'attnum') ?? 0,
             typeName: text(row, 'format_type'),

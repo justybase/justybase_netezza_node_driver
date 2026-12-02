@@ -34,6 +34,21 @@ class FakeReadableSocket extends EventEmitter {
 }
 
 describe('SocketTransport', () => {
+    test('fails closed instead of growing the handshake buffer without bound', async () => {
+        const { MAX_HANDSHAKE_BUFFER_BYTES } = require('../dist/cjs/transport/SocketTransport');
+
+        // One chunk just over the limit is enough: the pump loop copies every
+        // available chunk while a one-byte read waits. Before the cap this grew
+        // until ERR_MEMORY_ALLOCATION_FAILED.
+        const hostile = Buffer.alloc(MAX_HANDSHAKE_BUFFER_BYTES + 1, 0x07);
+        const socket = new FakeReadableSocket([hostile]);
+        const transport = new SocketTransport();
+        transport.attach(socket);
+
+        await expect(transport.readBytes(1)).rejects.toThrow(/transport limit/);
+        expect(transport.bufferedLength()).toBe(0);
+    });
+
     test('reads coalesced data and keeps unread bytes for the next read', async () => {
         const socket = new FakeReadableSocket([Buffer.from('abcdef')]);
         const transport = new SocketTransport();

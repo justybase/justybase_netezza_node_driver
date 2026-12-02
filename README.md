@@ -33,6 +33,20 @@ npm install @justybase/netezza-driver
 
 Requires Node.js **>= 22.0.0**.
 
+### Upgrading from 3.x to 4.0
+
+4.0.0 is a major release because a few behaviours are now stricter:
+
+| Change | What to do |
+| --- | --- |
+| Config is validated in the constructor | Pass a real `port` (1–65535) and finite `connectionTimeout` / `commandTimeout`. `0` still disables a deadline. |
+| `securityLevel` / `sslmode` must be valid | Fix typos such as `requier`; they now throw instead of falling back to plaintext. |
+| `release()` no longer throws on a second call | Remove the try/catch workaround; a double release is a no-op. |
+| ESM declarations are separate from CJS | If you deep-import from `dist/cjs`, switch to `@justybase/netezza-driver`; `exports` is the supported entry point. |
+
+Everything else in the public API keeps working. See
+[`CHANGELOG.md`](CHANGELOG.md) for the full list.
+
 ## Example application
 
 The repository includes a standalone [Electron SQL Editor example](examples/sql-editor-electron/README.md)

@@ -1,9 +1,21 @@
 import { EventEmitter } from 'node:events';
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
-import { validateProtocolLength } from '../protocol/ProtocolLength';
+import { NzProtocolError, validateProtocolLength } from '../protocol/ProtocolLength';
 
 export type Stream = net.Socket | tls.TLSSocket;
+
+/**
+ * Upper bound for the handshake transport buffer.
+ *
+ * The pump loop below copies every available chunk into one growable buffer
+ * while a single-byte read waits. A peer that keeps sending data — a hostile
+ * server or a server that streams before the handshake finishes — made the
+ * buffer double without limit and end in `ERR_MEMORY_ALLOCATION_FAILED`. A
+ * handshake never needs more than a few kilobytes, so anything above this is a
+ * protocol fault, not a slow read.
+ */
+export const MAX_HANDSHAKE_BUFFER_BYTES = 8 * 1024 * 1024;
 
 /**
  * Growable byte buffer over a TCP/TLS stream.
@@ -56,6 +68,13 @@ export class SocketTransport extends EventEmitter {
         }
 
         const newSize = Math.max(this._intBuf.length * 2, remaining + needed, 65536);
+        if (newSize > MAX_HANDSHAKE_BUFFER_BYTES) {
+            // Fail closed instead of allocating until the process dies.
+            throw new NzProtocolError(
+                `Handshake response exceeds the ${MAX_HANDSHAKE_BUFFER_BYTES}-byte transport limit ` +
+                    `(${remaining + needed} bytes buffered); the server is not speaking the handshake protocol.`
+            );
+        }
         const newBuf = Buffer.allocUnsafe(newSize);
         if (remaining > 0) {
             this._intBuf.copy(newBuf, 0, this._intBufStart, this._intBufEnd);

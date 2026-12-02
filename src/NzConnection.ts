@@ -180,6 +180,13 @@ type Stream = net.Socket | tls.TLSSocket;
 const READ_BUFFER_INITIAL_SIZE = 65536;
 /** A read buffer above this size is released after each response. */
 const READ_BUFFER_SHRINK_THRESHOLD = 256 * 1024;
+/**
+ * Hard cap for the connection's read buffer. A protocol payload is already
+ * capped by `MAX_PROTOCOL_PAYLOAD`, so a larger buffer only accumulates bytes
+ * that will never be consumed (a desynchronised or flooding peer). Without a
+ * cap that growth ends in `ERR_MEMORY_ALLOCATION_FAILED`.
+ */
+const MAX_READ_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /**
  * Netezza database connection.
@@ -257,6 +264,16 @@ class NzConnection extends EventEmitter {
 
         // Need to grow: allocate new buffer, preserving remaining data
         const newSize = Math.max(this._intBuf.length * 2, remaining + needed, 65536);
+        if (newSize > MAX_READ_BUFFER_BYTES) {
+            // Payloads are already capped by validateProtocolLength, so reaching
+            // this means the buffer accumulated data that will never be
+            // consumed. Failing with a protocol error beats allocating until
+            // the process dies.
+            throw new NzProtocolError(
+                `Read buffer would exceed the ${MAX_READ_BUFFER_BYTES}-byte limit ` +
+                    `(${remaining + needed} bytes needed); reconnect is required.`
+            );
+        }
         const newBuf = Buffer.allocUnsafe(newSize);
         if (remaining > 0) {
             this._intBuf.copy(newBuf, 0, this._intBufStart, this._intBufEnd);

@@ -32,10 +32,10 @@ module.exports = {
     // being averaged into a green build.
     coverageThreshold: {
         global: {
-            statements: 78,
-            branches: 78,
-            functions: 62,
-            lines: 78,
+            statements: 82,
+            branches: 80,
+            functions: 68,
+            lines: 82,
         },
     },
     verbose: true,

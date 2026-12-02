@@ -1,4 +1,4 @@
-const { createTextValueParser, parseTextValue, getCsNumeric } = require('../dist/cjs/types/TypeConversions');
+const { createTextValueParser, parseTextValue, getCsNumeric, timetzOutput } = require('../dist/cjs/types/TypeConversions');
 
 const MAX_NUMERIC_DIGIT_COUNT = 4;
 const NUMERIC_MAX_PRECISION = 38;
@@ -166,5 +166,33 @@ describe('TypeConversions - numeric binary parity', () => {
 
         expect(legacyGetCsNumeric(buffer, prec, scale, digitCount)).toEqual(expected);
         expect(getCsNumeric(buffer, prec, scale, digitCount)).toEqual(expected);
+    });
+});
+describe('TypeConversions - TIMETZ binary offset sign', () => {
+    // The wire stores the zone as seconds *west* of UTC, so the rendered sign
+    // is the opposite of the stored one. Netezza normalises -00 to +00, so a
+    // stored zero renders as +00.
+    const noonMicros = (12 * 3600 + 34 * 60 + 56) * 1000000;
+
+    function timetzBuffer(zoneSeconds) {
+        const buf = Buffer.alloc(12);
+        buf.writeBigInt64LE(BigInt(noonMicros), 0);
+        buf.writeInt32LE(zoneSeconds, 8);
+        return buf;
+    }
+
+    test.each([
+        { stored: 43200, expected: '12:34:56-12' },
+        { stored: 19800, expected: '12:34:56-05:30' },
+        { stored: 3600, expected: '12:34:56-01' },
+        { stored: 1800, expected: '12:34:56-00:30' },
+        { stored: 0, expected: '12:34:56+00' },
+        { stored: -1800, expected: '12:34:56+00:30' },
+        { stored: -3600, expected: '12:34:56+01' },
+        { stored: -19800, expected: '12:34:56+05:30' },
+        { stored: -43200, expected: '12:34:56+12' },
+        { stored: -46800, expected: '12:34:56+13' },
+    ])('stored zone $stored renders as $expected', ({ stored, expected }) => {
+        expect(timetzOutput(timetzBuffer(stored), 12)).toBe(expected);
     });
 });

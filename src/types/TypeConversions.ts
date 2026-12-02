@@ -151,15 +151,22 @@ export function intervalRecvFloat(data: Buffer, offset: number = 0): string {
 
 /**
  * Convert timetz (8-byte time + 4-byte zone offset) to string
+ *
+ * The wire stores the zone as seconds *west* of UTC, so the displayed sign is
+ * the opposite of the stored sign. A stored zero is the canonical `+00`:
+ * Netezza normalises `-00` to `+00` (`'12:34:56-00'::TIMETZ =
+ * '12:34:56+00'::TIMETZ` is true), so there is no minus-zero to preserve.
+ *
  * @param data - 12 bytes
  * @param fldlen - field length
  */
 export function timetzOutput(data: Buffer, fldlen: number, offset: number = 0): string {
     const time = timeRecvFloat(data, offset);
     const zoneSeconds = data.readInt32LE(offset + fldlen - 4);
+    const displayZone = -zoneSeconds;
 
-    const tzSign = zoneSeconds < 0 ? '-' : '+';
-    const absZone = Math.abs(zoneSeconds);
+    const tzSign = displayZone < 0 ? '-' : '+';
+    const absZone = Math.abs(displayZone);
     const tzHours = Math.floor(absZone / 3600);
     const tzMinutes = Math.floor((absZone % 3600) / 60);
     const tzSeconds = absZone % 60;

@@ -145,6 +145,79 @@ describeNz('NzPool Tests', () => {
 
         release();
     }, 30000);
+
+    test('ROLLBACK TO SAVEPOINT parsing keeps the transaction open (offline contract)', () => {
+        // Netezza itself rejects SAVEPOINT ("found SAVEPOINT ... expecting a
+        // keyword"), so this cannot be a live test. The parser still treats the
+        // form defensively for servers/proxies that do accept it; the offline
+        // coverage lives in tests/TransactionState.unit.test.js.
+        const { parseTransactionState } = require('../dist/cjs/protocol/transactionState');
+        expect(parseTransactionState('BEGIN; ROLLBACK TO SAVEPOINT sp1')).toEqual({ state: true, hadStart: true });
+        expect(parseTransactionState('ROLLBACK')).toEqual({ state: false, hadStart: false });
+    });
+
+    test('a released reader keeps the connection out of the idle queue', async () => {
+        const single = new NzPool({ ...config, max: 1 });
+        try {
+            const first = await single.connect();
+            // Opening a reader leaves the connection executing until it is closed.
+            const reader = await first.client.executeReader(
+                first.client.createCommand('SELECT 1 AS X FROM JUST_DATA..DIMDATE LIMIT 5')
+            );
+            await reader.read();
+
+            first.release();
+            // The busy session must be removed, not idled: the next checkout
+            // would otherwise collide with the still-open reader.
+            expect(single.totalCount).toBe(0);
+
+            await reader.close();
+
+            const second = await single.connect();
+            expect(second.client).not.toBe(first.client);
+            second.release();
+        } finally {
+            await single.end();
+        }
+    }, 30000);
+
+    test('release() twice is a no-op', async () => {
+        const { release } = await pool.connect();
+        release();
+        expect(() => release()).not.toThrow();
+        expect(pool.totalCount).toBe(1);
+    }, 30000);
+
+    test('commandTimeout from the config rejects a slow query and keeps the session', async () => {
+        const timed = new NzPool({ ...config, max: 1, commandTimeout: 1 });
+        try {
+            await expect(
+                timed.query('SELECT COUNT(*) FROM (SELECT F1.* FROM JUST_DATA..FACTPRODUCTINVENTORY F1, JUST_DATA..DIMDATE D1) T')
+            ).rejects.toThrow(/timeout/i);
+
+            // A cancelled command must not poison the pooled session.
+            const after = await timed.query('SELECT 42 AS N');
+            expect(Number(after.rows[0].N)).toBe(42);
+        } finally {
+            await timed.end();
+        }
+    }, 60000);
+
+    test('a connection can reconnect after close on the same instance', async () => {
+        const { NzConnection } = require('../dist/cjs/NzConnection');
+        const connection = new NzConnection(config);
+        await connection.connect();
+        const before = await connection.query('SELECT 1 AS N');
+        expect(Number(before.rows[0].N)).toBe(1);
+
+        await connection.close();
+        await connection.connect();
+
+        // Session state (including the protocol fault flag) must be reset.
+        const after = await connection.query('SELECT 2 AS N');
+        expect(Number(after.rows[0].N)).toBe(2);
+        await connection.close();
+    }, 30000);
 });
 
 /** COUNT(*) comes back as a BIGINT, so it is normalized for comparisons. */

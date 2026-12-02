@@ -7,7 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-02
 ### Added
+- `commandTimeout` is part of `NzConnectionConfig` and the connection string
+  (`?commandTimeout=`), so the per-command default can be set without reaching
+  into the instance. `0` disables the deadline.
+- `scripts/verify-package.js` (`npm run verify:package`) checks the published
+  tarball: required files, no internal paths, and a correct `dist/esm`
+  marker. CI and `prepublishOnly` run it.
+- `tests/types/published-dts.test-d.ts` compiles against `dist`, so the shipped
+  declarations and export conditions are verified as a consumer sees them.
+- `tests/Metadata.internals.unit.test.js` covers the catalog/DDL layer offline
+  with canned catalog rows.
+- CI gained a Windows job, `npm audit --omit=dev`, least-privilege permissions,
+  concurrency, timeouts and a coverage artifact. Publishing uses npm Trusted
+  Publishing through a protected `npm-publish` environment.
+
+### Changed
+- **Breaking:** `package.json` exports now resolve declarations per condition
+  (`import` → `dist/esm/index.d.ts`, `require` → `dist/cjs/index.d.ts`), and
+  `dist/esm` declarations carry explicit `.js` specifiers.
+- **Breaking:** the object config is validated in the constructor: `port` must
+  be 1–65535, timeouts must be finite and non-negative. A bad value throws
+  instead of being passed to `net.connect` or silently disabling a deadline.
+- **Breaking:** `release()` on a pool connection is idempotent instead of
+  throwing on the second call, so it is safe in `finally`.
+- An empty explicit `appName`/`osUser`/`clientHostName` and the rest of the
+  `securityLevel`/`sslmode` semantics below are unchanged from the previous
+  unreleased pass.
 - `SslMode`, `normalizeSslMode`, `resolveTlsPolicy` and `SslModeValue` are
   exported. `resolveTlsPolicy` reports the certificate policy
   (`rejectUnauthorized`, `verifyHostname`) separately from the handshake
@@ -15,8 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `createDiagnostics()` and the `Diagnostics` type are exported, so code that
   inspects or resets the counters shares one definition with the driver.
 - `allowsPlaintext()` is exported alongside `SecurityLevel`.
-
-### Changed
 - **Breaking:** `NzConnectionConfig.securityLevel` is typed as
   `SecurityLevelValue` instead of `string`, and an unknown value now throws in
   the constructor. A connection string with a misspelled `securityLevel` or
@@ -40,6 +65,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `protocol/transactionState.ts`, the TLS policy to `sslMode.ts`.
 
 ### Fixed
+- A pool with `min > 0` no longer crashes the process when a warmup connection
+  fails and no `error` listener is attached, and it retries the warmup with
+  exponential backoff instead of staying below `min` forever.
+- A queued checkout that timed out while its replacement connection was still
+  connecting left that connection without an owner, so a `max: 1` pool never
+  handed out another connection and `end()` hung. The late client now goes to
+  the idle queue.
+- `connect()` clears the previous session's protocol state, so an instance that
+  faulted or timed out can open a fresh session instead of failing every later
+  command with "reconnect is required".
+- `cancel()` keeps its deadline for the whole request; a server that accepts
+  the cancel socket and never closes it no longer leaves the promise pending.
+- `ROLLBACK TO SAVEPOINT` no longer marks the transaction closed, which had let
+  the pool skip rollback-on-release and leak uncommitted data.
+- A reader released while it still owns the protocol stream, or after a frame
+  boundary was lost, is removed from the pool instead of being idled and
+  failing the next checkout.
+- `NzDataReader.close()` rethrows a protocol fault from the drain instead of
+  swallowing it, and `query()` now returns notices that arrive after
+  `CommandComplete`.
+- `NzPool.end()` waits for the sockets to finish closing before resolving, and
+  `maxLifetimeSeconds` now also applies to `min` warmup connections.
+- `getColumns()` on an unqualified name that exists in several schemas throws
+  instead of returning a merged column list.
 - `DbosTupleDesc.clear()` now resets the scalar header fields, so a cleared
   descriptor no longer reports a stale field count.
 - Resetting the diagnostics counters keeps the decoder attached to the live
