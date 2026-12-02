@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sample; scenarios whose baseline is under 10 ms are reported but not
   enforced, because timer noise there exceeds the budget. Verified to catch an
   injected 3x slowdown (exit 1) and to pass on the clean build.
+- `benchmarks/PERFORMANCE.md` records the phase, row-object and value-cache
+  measurements. Lazy column decoding was investigated and rejected: cells are
+  decoded in place from the shared read buffer, so lazy decoding would have to
+  copy rows and would move the `ValueCache` (worth 2.2x-4.8x on repeated data)
+  off the batch path. A row-object micro-optimisation measured inside the
+  noise floor (+0.6% to +3.9%) and was reverted rather than kept.
 
 ## [4.0.1] - 2026-12-02
 
