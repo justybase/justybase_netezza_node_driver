@@ -7,20 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- `timetzOutput` inverted the UTC offset on the binary (DBOS) decode path:
-  every non-zero zone rendered with the opposite sign (`12:00:00-12` became
-  `12:00:00+12`). The wire stores the zone as seconds *west* of UTC, so the
-  displayed sign must be negated. The text path was unaffected, which is why
-  the existing `types.timetz.offset` case (no `FROM`) never caught it.
-- A stored zero zone now renders as `+00` rather than `-00`. Netezza
-  normalises `-00` to `+00` (`'12:34:56-00'::TIMETZ = '12:34:56+00'::TIMETZ`
-  is true), so there is no minus-zero to preserve.
-
-### Tests
-- `tests/TypeConversions.test.js` covers the binary TIMETZ offset sign for
-  negative, positive, sub-hour and UTC zones.
-
 ## [4.0.0] - 2026-12-02
 ### Added
 - `commandTimeout` is part of `NzConnectionConfig` and the connection string
@@ -482,6 +468,13 @@ const str = reader.getString(0); // Recommended
 - Supports CommonJS module format
 - Includes debug logging support via `debug` package
 
+[4.0.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.5.0...v4.0.0
+[3.5.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.4...v3.5.0
+[3.4.4]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.3...v3.4.4
+[3.4.3]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.2...v3.4.3
+[3.4.2]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.1...v3.4.2
+[3.4.1]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.0...v3.4.1
+[3.4.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.3.0...v3.4.0
 [3.3.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.2.2...v3.3.0
 [3.2.2]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.2.1...v3.2.2
 [3.2.1]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.2.0...v3.2.1

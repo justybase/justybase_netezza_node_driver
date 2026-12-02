@@ -75,6 +75,24 @@ jobs:
       - name: Unit tests
         run: npm run test:unit:run
 
+      # Re-running a release must be harmless: the version may already be on
+      # npm because a previous run published it, or because it was published
+      # from workflow_dispatch before the GitHub Release existed. npm rejects
+      # a second PUT with the same version, so check first and skip if needed.
+      - name: Check whether this version is already on npm
+        id: published
+        shell: bash
+        run: |
+          PKG_NAME=$(node -p "require('./package.json').name")
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${PKG_VERSION} is already published; skipping npm publish"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "${PKG_NAME}@${PKG_VERSION} is not published yet"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish driver to npm (dry run)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
         env:
@@ -82,7 +100,7 @@ jobs:
         run: npm publish --access public --provenance --dry-run
 
       - name: Publish driver to npm
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) && steps.published.outputs.exists == 'false' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --access public --provenance
