@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Buffer parameters were emitted as PostgreSQL `E'\x..'` escapes. Netezza
+  rejects that syntax (`parser_typecast_constant: error reading type 'E'`), so
+  binding a `Buffer` always failed. The driver now emits the `x'<hex>'` binary
+  literal the appliance accepts, verified with a live round-trip.
+- A NUL byte in a bound string or in the SQL text truncated the statement at
+  the wire terminator and reset the connection. Both are now rejected locally
+  with a `TypeError` before anything is written, matching the Rust and nzpy
+  drivers.
+- The parameter lexer treated `\` as an escape inside string literals, so a
+  literal ending in a backslash (`'C:\'`) swallowed the following placeholder;
+  Netezza treats a backslash as an ordinary character. Block comments are now
+  nested like the server, so a placeholder after an inner `*/` stays inside the
+  comment instead of being substituted.
+
+### Tests
+- `tests/SqlParameters.unit.test.js` covers the binary literal, NUL rejection,
+  backslash handling and nested comments.
+- `tests/AdditionalSmokeTests.smoke.test.js` verifies the same behaviour
+  against a live appliance, including that a rejected NUL leaves the
+  connection usable.
+
 ## [4.0.0] - 2026-12-02
 ### Added
 - `commandTimeout` is part of `NzConnectionConfig` and the connection string

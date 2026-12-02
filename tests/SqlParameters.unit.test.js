@@ -43,8 +43,17 @@ describe('escapeLiteral', () => {
         expect(() => escapeLiteral(new Date('invalid'))).toThrow(TypeError);
     });
 
-    test('buffers use hex escape', () => {
-        expect(escapeLiteral(Buffer.from([0xab, 0xcd]))).toBe("E'\\\\xabcd'");
+    test('buffers use the Netezza binary literal', () => {
+        // Netezza accepts x'..' and rejects PostgreSQL's E'\\x..' escape.
+        expect(escapeLiteral(Buffer.from([0xab, 0xcd]))).toBe("x'abcd'");
+        expect(escapeLiteral(Buffer.alloc(0))).toBe("x''");
+    });
+
+    test('rejects strings containing NUL', () => {
+        // The query packet is NUL-terminated, so an embedded NUL would
+        // truncate the statement on the wire.
+        expect(() => escapeLiteral('ab\u0000cd')).toThrow(TypeError);
+        expect(() => escapeLiteral('\u0000')).toThrow(TypeError);
     });
 
     test('rejects unsupported object types', () => {
@@ -71,11 +80,37 @@ describe('substituteParameters', () => {
         expect(substituteParameters('SELECT $1 || $1', ['ab'])).toBe("SELECT 'ab' || 'ab'");
     });
 
-    test('does not replace placeholders inside string literals or escaped strings', () => {
-        const sql = "SELECT '$1', E'escaped \\\'$2\\'', $1";
-        expect(substituteParameters(sql, ['value', 'other'])).toBe(
-            "SELECT '$1', E'escaped \\\'$2\\'', 'value'"
-        );
+    test('does not replace placeholders inside a complete string literal', () => {
+        // A backslash does not escape the closing quote, so this is one
+        // complete literal followed by a real `$1`.
+        const sql = "SELECT 'a\\b', $1";
+        expect(substituteParameters(sql, ['value'])).toBe("SELECT 'a\\b', 'value'");
+    });
+
+    test('a backslash before a quote still closes the literal', () => {
+        // The old lexer skipped `\'` as an escape and swallowed the `$2` that
+        // Netezza sees outside the literal. The server treats `'escaped \'` as
+        // a closed string, so `$2` must be substituted.
+        const sql = "SELECT 'escaped \\', $2";
+        expect(substituteParameters(sql, ['value', 'other'])).toBe("SELECT 'escaped \\', 'other'");
+    });
+
+    test('treats a backslash as an ordinary character in a string', () => {
+        // 'C:\' is a valid literal for Netezza; the quote closes it. A `$1`
+        // after it is a real placeholder, not part of the string.
+        expect(substituteParameters("SELECT 'C:\\', $1", ['x'])).toBe("SELECT 'C:\\', 'x'");
+        expect(substituteParameters("SELECT 'a\\b', $1", ['x'])).toBe("SELECT 'a\\b', 'x'");
+    });
+
+    test('nests block comments like the server', () => {
+        // Netezza nests block comments, so the first `*/` does not end the
+        // outer comment. A placeholder after the inner close is still inside.
+        const sql = 'SELECT 1 /* outer /* inner */ $1 */ , $1';
+        expect(substituteParameters(sql, ['value'])).toBe("SELECT 1 /* outer /* inner */ $1 */ , 'value'");
+    });
+
+    test('handles unterminated block comments', () => {
+        expect(substituteParameters('SELECT 1 /* $1', ['x'])).toBe('SELECT 1 /* $1');
     });
 
     test('does not replace placeholders inside quoted identifiers or comments', () => {

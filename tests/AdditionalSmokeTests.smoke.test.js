@@ -434,3 +434,58 @@ describeNz('Additional Smoke Tests - TIMETZ', () => {
         expect(String(result.rows[0].T)).toBe('12:00:00+00');
     });
 });
+
+describeNz('Additional Smoke Tests - Parameter binding', () => {
+    let conn;
+
+    beforeAll(async () => {
+        conn = new NzConnection(config);
+        await conn.connect();
+    });
+
+    afterAll(async () => {
+        if (conn) await conn.close();
+    });
+
+    test('a Buffer parameter round-trips as a binary literal', async () => {
+        // Netezza only accepts x'..'; the PostgreSQL E'\\x..' form is a parse
+        // error, so this also guards against reintroducing it.
+        const payload = Buffer.from('ab\u0001\u00ff', 'latin1');
+        const result = await conn.query('SELECT $1::VARBINARY(16) AS V', [payload]);
+        const value = result.rows[0].V;
+        expect(Buffer.isBuffer(value)).toBe(true);
+        expect(value.toString('hex')).toBe(payload.toString('hex'));
+    });
+
+    test('a NUL in a parameter is rejected before it reaches the socket', async () => {
+        // The query packet is NUL-terminated: sending this used to truncate
+        // the statement and reset the connection.
+        await expect(conn.query('SELECT $1 AS V', ['a\u0000b'])).rejects.toThrow(/NUL/);
+
+        const alive = await conn.query('SELECT 99 AS N');
+        expect(alive.rows[0].N).toBe(99);
+    });
+
+    test('a NUL in the SQL text is rejected before it reaches the socket', async () => {
+        await expect(conn.query("SELECT 'a\u0000b' AS V")).rejects.toThrow(/NUL/);
+
+        const alive = await conn.query('SELECT 98 AS N');
+        expect(alive.rows[0].N).toBe(98);
+    });
+
+    test('a backslash is an ordinary character and quotes still escape', async () => {
+        const result = await conn.query('SELECT $1 AS A, $2 AS B', ['C:\\', "it's"]);
+        expect(result.rows[0].A).toBe('C:\\');
+        expect(result.rows[0].B).toBe("it's");
+    });
+
+    test('nested block comments hide placeholders like the server does', async () => {
+        // The placeholder sits inside the outer comment even after the inner
+        // one closes, so the server must not see the substitution.
+        const result = await conn.query('SELECT 1 AS N /* outer /* inner */ $1 */', ['ignored']);
+        expect(result.rows[0].N).toBe(1);
+
+        const after = await conn.query('SELECT $1 AS V /* $1 */', ['kept']);
+        expect(after.rows[0].V).toBe('kept');
+    });
+});

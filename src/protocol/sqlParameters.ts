@@ -18,6 +18,12 @@ export function escapeLiteral(value: unknown): string {
     }
     if (typeof value === 'bigint') return String(value);
     if (typeof value === 'string') {
+        // The query packet is NUL-terminated, so an embedded NUL would truncate
+        // the statement at the server. Reject it instead of sending a shorter
+        // (and potentially different) query.
+        if (value.includes('\u0000')) {
+            throw new TypeError('Cannot bind a string containing a NUL (\\u0000) character');
+        }
         return `'${value.replace(/'/g, "''")}'`;
     }
     if (value instanceof Date) {
@@ -31,7 +37,9 @@ export function escapeLiteral(value: unknown): string {
             .replace(/\.\d{3}Z$/, '')}'`;
     }
     if (Buffer.isBuffer(value)) {
-        return `E'\\\\x${value.toString('hex')}'`;
+        // Netezza accepts x'<hex>' for binary literals and rejects the
+        // PostgreSQL-style E'\\x..' escape (verified against the appliance).
+        return `x'${value.toString('hex')}'`;
     }
     throw new TypeError(
         `Unsupported parameter type: ${Object.prototype.toString.call(value)}. ` +
@@ -77,25 +85,38 @@ export function substituteParameters(sql: string, params: unknown[]): string {
             continue;
         }
 
-        // SQL block comments may contain arbitrary '$1'-like text.
+        // SQL block comments may contain arbitrary '$1'-like text. Netezza
+        // nests them, so track depth: stopping at the first `*/` would resume
+        // substitution inside a comment and change what the server executes.
         if (ch === '/' && sql[i + 1] === '*') {
-            const commentEnd = sql.indexOf('*/', i + 2);
-            if (commentEnd === -1) {
-                result += sql.slice(i);
-                break;
+            const start = i;
+            let depth = 0;
+            while (i < sql.length) {
+                if (sql[i] === '/' && sql[i + 1] === '*') {
+                    depth++;
+                    i += 2;
+                    continue;
+                }
+                if (sql[i] === '*' && sql[i + 1] === '/') {
+                    depth--;
+                    i += 2;
+                    if (depth === 0) break;
+                    continue;
+                }
+                i++;
             }
-            result += sql.slice(i, commentEnd + 2);
-            i = commentEnd + 2;
+            result += sql.slice(start, i);
             continue;
         }
 
         if (ch === "'") {
+            // Netezza treats a backslash as an ordinary character inside a
+            // string (verified against the appliance: 'a\' is valid and keeps
+            // the backslash), so only a doubled quote ends the literal. Treating
+            // `\` as an escape would mis-parse `'C:\'` and substitute inside
+            // what the server still sees as a string.
             const start = i++;
             while (i < sql.length) {
-                if (sql[i] === '\\' && i + 1 < sql.length) {
-                    i += 2;
-                    continue;
-                }
                 if (sql[i] !== "'") {
                     i++;
                     continue;
