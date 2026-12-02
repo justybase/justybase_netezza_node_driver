@@ -3,16 +3,30 @@ name: Publish driver package
 on:
   release:
     types: [published]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and verify without publishing
+        type: boolean
+        default: false
 
+# `id-token: write` is what npm Trusted Publishing (OIDC) needs. The workflow
+# runs in a protected `npm-publish` environment, so a release cannot publish
+# without a reviewer approving the job.
 permissions:
   contents: read
   id-token: write
+
+concurrency:
+  group: publish-driver-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish:
     name: Build and publish driver
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm-publish
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -20,7 +34,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          # Trusted Publishing needs npm >= 11.5.1, which ships with Node 24.
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
@@ -44,10 +59,24 @@ jobs:
             echo "workflow_dispatch: skipping tag check; publishing package.json version ${PKG_VERSION}"
           fi
 
+      # The same offline gate as CI, plus the tarball check. `--ignore-scripts`
+      # cannot bypass this step because it runs here explicitly.
+      - name: Quality gate
+        run: npm run check
+
       - name: Build driver package
         run: npm run build
 
+      - name: Verify tarball contents
+        run: npm run verify:package
+
+      - name: Unit tests
+        run: npm run test:unit:run
+
+      - name: Publish driver to npm (dry run)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+        run: npm publish --access public --provenance --dry-run
+
       - name: Publish driver to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
         run: npm publish --access public --provenance

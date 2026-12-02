@@ -6,9 +6,20 @@ on:
   pull_request:
     branches: [ main ]
 
+# Least privilege: the build only reads the repository. Fork PRs get the same
+# restricted token, so no step can be used to push or comment.
+permissions:
+  contents: read
+
+# A new push to the same branch or PR supersedes the previous run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -42,11 +53,44 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify published package contents
+        run: npm run verify:package
+
+      - name: Unit tests
+        run: npm run test:unit:run
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+  # Windows catches path and CRLF assumptions that Ubuntu cannot.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 22.x
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
       - name: Unit tests
         run: npm run test:unit:run
 
   coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: build
 
     steps:
@@ -64,5 +108,13 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Unit coverage
-        run: npm run test:coverage:unit:run -- --coverageReporters=text-summary
+      - name: Unit coverage (fails below the configured thresholds)
+        run: npm run test:coverage:unit:run -- --coverageReporters=text-summary --coverageReporters=lcov
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          if-no-files-found: error
+          retention-days: 14

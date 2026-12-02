@@ -8,16 +8,24 @@
   "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/cjs/index.d.ts",
-      "import": "./dist/esm/index.js",
-      "require": "./dist/cjs/index.js"
-    }
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      },
+      "default": "./dist/cjs/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
     "images",
     "README.md",
     "CHANGELOG.md",
+    ".env.example",
     "LICENSE",
     "NOTICE"
   ],
@@ -40,7 +48,7 @@
     "test:unit": "npm run build && npm run test:unit:run",
     "test:unit:run": "jest --runInBand --config jest.config.js --testPathPatterns=\"(\\.unit\\.|TypeConversions|StackOverflowPrevention)\"",
     "test:smoke": "npm run build && npm run test:smoke:run",
-    "test:smoke:run": "jest --runInBand --config jest.config.js --testPathPatterns=\\.smoke\\.",
+    "test:smoke:run": "jest --runInBand --config jest.config.js --testPathPatterns=\"\\.smoke\\.\" --testPathIgnorePatterns=\"/node_modules/\" \"/dist/\" \"tests/CSharpComparison\\.smoke\\.test\\.js$\"",
     "test:full": "npm run build && npm run test:full:run",
     "test:full:run": "jest --runInBand --config jest.config.js",
     "test:reference": "npm run build && dotnet build tools/csharp-reference/CSharpReference.csproj -c Release && jest --runInBand --config jest.config.js --runTestsByPath tests/CSharpComparison.smoke.test.js",

@@ -16,7 +16,7 @@ It allows for direct connection to IBM Netezza / PureData System for Analytics d
 ## Key Features
 
 - **Pure TypeScript**: No native bindings, no ODBC/CLI required.
-- **High Performance**: Optimized for large result sets using internal buffer pooling.
+- **High Performance**: one growable read buffer per connection, discarded rows skipped by length, with offline replay benchmarks in [`PERFORMANCE.md`](PERFORMANCE.md).
 - **pg-style `query()`**: `connection.query()` / `pool.query()` return buffered `QueryResult` (`rows`, `rowCount`, `fields`).
 - **ADO.NET Style API**: Familiar Connection/Command/Reader pattern when you need streaming readers.
 - **Connection strings**: `netezza://` / `nz://` URIs via `parseConnectionString` or `new NzConnection(uri)`.
@@ -74,7 +74,7 @@ async function example() {
         }
         console.log('rowCount:', result.rowCount);
     } finally {
-        connection.close();
+        await connection.close();
     }
 }
 ```
@@ -172,6 +172,53 @@ Known identifiers are available as `ClientTypeId`: `Invalid` (-1), `None`
 `Node` (15). Other signed 16-bit values can also be supplied for server-
 specific or future client types. This option is available in object
 configuration; connection-string query parameters do not change it.
+
+### Timeouts and cancellation
+
+Two independent deadlines are supported:
+
+| Option | Where | Default | Meaning |
+| --- | --- | --- | --- |
+| `connectionTimeout` | config / `?connectionTimeout=` | `10` s | socket + handshake, also used for the cancel request |
+| `commandTimeout` | config / `?commandTimeout=` / `NzCommand.commandTimeout` | `30` s | `execute()` / `executeReader()` startup |
+
+`0` disables a deadline. Invalid values are rejected in the constructor instead
+of silently disabling it. A command that exceeds its deadline rejects with
+`NzTimeoutError` (code `NZ_TIMEOUT`) and the driver sends a cancel request in
+the background; the connection stays usable.
+
+```typescript
+const connection = new NzConnection({
+    // ...
+    connectionTimeout: 15, // seconds, 0 = no deadline
+    commandTimeout: 120,
+});
+connection.commandTimeout = 60; // default for new commands
+connection.createCommand('SELECT 1').commandTimeout = 5; // per command
+```
+
+### Multiple result sets
+
+A statement batch (`SELECT 1; SELECT 2`) produces several result sets. The
+reader exposes the first one; `nextResult()` advances to the next row-returning
+result and returns `false` when there are none left:
+
+```typescript
+const reader = await connection.createCommand('SELECT 1 AS a; SELECT 2 AS b').executeReader();
+
+do {
+    while (await reader.read()) {
+        console.log(reader.getRowObject());
+    }
+} while (await reader.nextResult());
+
+await reader.close();
+```
+
+`close()` is always required (or `for await`, which closes automatically); it
+drains the unread protocol bytes up to `ReadyForQuery` so the connection can be
+reused. If the drain hits a protocol fault, `close()` rethrows it rather than
+pretending the session is healthy.
 
 ### Errors
 
@@ -347,7 +394,7 @@ async function example() {
             await reader.close();
         }
     } finally {
-        connection.close();
+        await connection.close();
     }
 }
 ```
@@ -416,14 +463,15 @@ This driver exposes both a pg-style buffered `query()` API and ADO.NET-inspired 
 
 Important: this project is an independent TypeScript implementation and does not reuse code from the `node-netezza` package. The functional and architectural inspiration comes from the C# implementation referenced above.
 
-> **Note**: The `node-netezza` package is included for **benchmarking**. The primary live compatibility reference is the C# `JustyBase.NetezzaDriver`.
+The primary live compatibility reference is the C# `JustyBase.NetezzaDriver`; `node-netezza` is only an optional comparison in `tools/examples/performance_test.js`.
 
 ## Cross-driver conformance tests
 
-The shared corpus lives in `conformance/` at the workspace root and will move
-to `tests/conformance` as a submodule. It provisions its own `CONFORMANCE`
-schema on a live appliance and runs the same case corpus against Node, Rust,
-C# and Python.
+The shared corpus lives in the multi-driver workspace at `../conformance`
+(a sibling of this repository, not part of the published package), so these
+commands only work from that workspace checkout. It provisions its own
+`CONFORMANCE` schema on a live appliance and runs the same case corpus against
+Node, Rust, C# and Python.
 
 ```powershell
 ..\conformance\run-all.ps1 -Profile smoke -Bootstrap
@@ -473,14 +521,24 @@ export NZ_DEV_PASSWORD=your_password
 npm run test:unit
 ```
 
-Covers SQL parameter escaping, `NzDatabaseError` parsing, and connection-string parsing. No database required.
+The offline suite needs no database. It covers the protocol framing and length
+validation, both row decoders (text and DBOS), numeric/temporal/type
+conversions, SQL parameter substitution, connection-string and TLS policy,
+transaction tracking, pool lifecycle, the reader's result boundaries, timeouts,
+cancel deadlines, metadata/DDL reconstruction and external-table handling, plus
+byte-exact replay fixtures for the three shared benchmarks.
 
 Compile-time type tests in [`tests/types/`](tests/types) guard the generic
-`query<T>()` / `executeReader<T>()` typings (and the typed rows they return):
+`query<T>()` / `executeReader<T>()` typings (and the typed rows they return),
+and [`published-dts.test-d.ts`](tests/types/published-dts.test-d.ts) compiles
+against `dist/cjs/index.d.ts`, so the packaged declarations are checked too:
 
 ```bash
 npm run typecheck:types
 ```
+
+CI also enforces a coverage threshold (`jest.config.js`, `coverageThreshold`)
+and verifies the tarball contents with `npm run verify:package`.
 
 ### Smoke Tests (Fast)
 

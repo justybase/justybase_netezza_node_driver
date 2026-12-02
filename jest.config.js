@@ -27,6 +27,17 @@ module.exports = {
     // that the package actually executes; Jest has no TypeScript transformer.
     collectCoverageFrom: ['dist/cjs/**/*.js'],
     coverageProvider: 'v8',
+    // A regression below these numbers fails CI. They sit just under the
+    // current offline coverage, so a new untested branch is caught instead of
+    // being averaged into a green build.
+    coverageThreshold: {
+        global: {
+            statements: 78,
+            branches: 78,
+            functions: 62,
+            lines: 78,
+        },
+    },
     verbose: true,
     bail: 0,
     clearMocks: true,

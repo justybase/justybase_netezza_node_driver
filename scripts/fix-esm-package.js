@@ -14,6 +14,15 @@ fs.writeFileSync(
   JSON.stringify({ type: 'module' }, null, 2) + '\n'
 );
 
+// An explicit marker for the CommonJS tree too: today the root package has no
+// `type`, so `.js` is CommonJS by default. Adding `"type": "module"` to the
+// root later would silently reinterpret `dist/cjs` without this file.
+const cjsRoot = path.join(__dirname, '..', 'dist', 'cjs');
+fs.writeFileSync(
+  path.join(cjsRoot, 'package.json'),
+  JSON.stringify({ type: 'commonjs' }, null, 2) + '\n'
+);
+
 function resolveSpecifier(fromFile, spec) {
   if (!spec.startsWith('.')) return null;
   if (spec.endsWith('.js') || spec.endsWith('.json') || spec.endsWith('.node')) {
@@ -73,7 +82,10 @@ function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, ent.name);
     if (ent.isDirectory()) walk(p);
-    else if (ent.name.endsWith('.js')) rewriteFile(p);
+    // `.d.ts` must be rewritten too: when the package points the ESM `types`
+    // condition at `dist/esm`, an extensionless declaration import fails to
+    // resolve under `moduleResolution: node16`/`bundler`.
+    else if (ent.name.endsWith('.js') || ent.name.endsWith('.d.ts')) rewriteFile(p);
   }
 }
 
