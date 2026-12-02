@@ -47,11 +47,13 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Compile-time type tests
-        run: npm run typecheck:types
-
+      # Must run before the compile-time type tests: they include
+      # tests/types/published-dts.test-d.ts, which resolves against dist.
       - name: Build
         run: npm run build
+
+      - name: Compile-time type tests
+        run: npm run typecheck:types
 
       - name: Verify published package contents
         run: npm run verify:package

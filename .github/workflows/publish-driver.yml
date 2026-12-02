@@ -59,13 +59,15 @@ jobs:
             echo "workflow_dispatch: skipping tag check; publishing package.json version ${PKG_VERSION}"
           fi
 
+      # Build first: `check` runs the compile-time type tests, and
+      # `tests/types/published-dts.test-d.ts` resolves against `dist`.
+      - name: Build driver package
+        run: npm run build
+
       # The same offline gate as CI, plus the tarball check. `--ignore-scripts`
       # cannot bypass this step because it runs here explicitly.
       - name: Quality gate
         run: npm run check
-
-      - name: Build driver package
-        run: npm run build
 
       - name: Verify tarball contents
         run: npm run verify:package
