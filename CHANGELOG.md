@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-02
+
 ### Fixed
 - A column named `__proto__` disappeared from `getRowObject()` and
   `getOrdinal('__proto__')` returned `Object.prototype` instead of an ordinal.
@@ -499,6 +501,7 @@ const str = reader.getString(0); // Recommended
 - Supports CommonJS module format
 - Includes debug logging support via `debug` package
 
+[4.0.1]: https://github.com/justybase/justybase_netezza_node_driver/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.5.0...v4.0.0
 [3.5.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.4...v3.5.0
 [3.4.4]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.3...v3.4.4
