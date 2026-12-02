@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `timetzOutput` inverted the UTC offset on the binary (DBOS) decode path:
+  every non-zero zone rendered with the opposite sign (`12:00:00-12` became
+  `12:00:00+12`). The wire stores the zone as seconds *west* of UTC, so the
+  displayed sign must be negated. The text path was unaffected, which is why
+  the existing `types.timetz.offset` case (no `FROM`) never caught it.
+- A stored zero zone now renders as `+00` rather than `-00`. Netezza
+  normalises `-00` to `+00` (`'12:34:56-00'::TIMETZ = '12:34:56+00'::TIMETZ`
+  is true), so there is no minus-zero to preserve.
+
+### Tests
+- `tests/TypeConversions.test.js` covers the binary TIMETZ offset sign for
+  negative, positive, sub-hour and UTC zones.
+
 ## [4.0.0] - 2026-12-02
 ### Added
 - `commandTimeout` is part of `NzConnectionConfig` and the connection string
