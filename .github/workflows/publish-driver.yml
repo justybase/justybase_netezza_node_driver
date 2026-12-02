@@ -10,9 +10,9 @@ on:
         type: boolean
         default: false
 
-# `id-token: write` is what npm Trusted Publishing (OIDC) needs. The workflow
-# runs in a protected `npm-publish` environment, so a release cannot publish
-# without a reviewer approving the job.
+# `id-token: write` lets npm Trusted Publishing (OIDC) prove the workflow
+# identity when it is configured on npmjs.com. The NPM_TOKEN secret is set as
+# NODE_AUTH_TOKEN as a fallback, so publishing also works with a classic token.
 permissions:
   contents: read
   id-token: write
@@ -77,8 +77,12 @@ jobs:
 
       - name: Publish driver to npm (dry run)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --access public --provenance --dry-run
 
       - name: Publish driver to npm
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --access public --provenance
