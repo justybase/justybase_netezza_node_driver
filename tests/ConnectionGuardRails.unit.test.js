@@ -124,3 +124,67 @@ describe('NzTimeoutError', () => {
         expect(typeof NzProtocolError).toBe('function');
     });
 });
+
+describe('object config validation', () => {
+    test.each([
+        ['connectionTimeout: NaN', { connectionTimeout: NaN }],
+        ['connectionTimeout: Infinity', { connectionTimeout: Infinity }],
+        ['connectionTimeout: -1', { connectionTimeout: -1 }],
+        ['commandTimeout: NaN', { commandTimeout: NaN }],
+        ['commandTimeout: -5', { commandTimeout: -5 }],
+        ['port: 0', { port: 0 }],
+        ['port: 70000', { port: 70000 }],
+        ['port: 5480.5', { port: 5480.5 }],
+    ])('rejects %s in the constructor', (_label, overrides) => {
+        expect(() => new NzConnection({ ...baseConfig, ...overrides })).toThrow(RangeError);
+    });
+
+    test('accepts 0 as "no deadline" for both timeouts', () => {
+        const connection = new NzConnection({ ...baseConfig, connectionTimeout: 0, commandTimeout: 0 });
+        expect(connection.connectionTimeout).toBe(0);
+        expect(connection.commandTimeout).toBe(0);
+    });
+
+    test('propagates commandTimeout from the config to commands', () => {
+        const connection = new NzConnection({ ...baseConfig, commandTimeout: 7 });
+        expect(connection.commandTimeout).toBe(7);
+        expect(connection.createCommand('SELECT 1').commandTimeout).toBe(7);
+    });
+
+    test('parses commandTimeout from a connection string', () => {
+        const config = parseConnectionString('nz://user:pw@host/db?commandTimeout=12');
+        expect(config.commandTimeout).toBe(12);
+        expect(new NzConnection(config).commandTimeout).toBe(12);
+    });
+
+    test('rejects a non-integer commandTimeout in a connection string', () => {
+        expect(() => parseConnectionString('nz://user:pw@host/db?commandTimeout=1.5')).toThrow(/commandTimeout/);
+    });
+});
+
+describe('NzConnection reconnect state', () => {    test('connect() clears a previous protocol fault so the instance can be reused', async () => {
+        const connection = new NzConnection({ ...baseConfig, port: 1, connectionTimeout: 1 });
+        connection.on('error', () => {});
+
+        // Simulate the state left behind by a protocol fault: the old code kept
+        // `_protocolFaulted` and the buffer cursors, so every later command
+        // failed with "Connection protocol is invalid" even on a new session.
+        connection._protocolFaulted = true;
+        connection._intBufStart = 5;
+        connection._intBufEnd = 9;
+
+        // Port 1 refuses the connection; the state must be clean regardless.
+        await expect(connection.connect()).rejects.toThrow();
+
+        expect(connection._protocolFaulted).toBe(false);
+        expect(connection._intBufStart).toBe(0);
+        expect(connection._intBufEnd).toBe(0);
+    });
+
+    test('connect() rejects a second call on an already open connection', async () => {
+        const connection = new NzConnection(baseConfig);
+        connection._connected = true;
+
+        await expect(connection.connect()).rejects.toThrow(/already open/i);
+    });
+});

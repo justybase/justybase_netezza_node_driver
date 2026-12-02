@@ -153,4 +153,68 @@ describe('NzPool lifecycle', () => {
         checkout.release();
         await pool.end();
     });
+
+    test('a failed warmup does not crash a process without an error listener', async () => {
+        // `EventEmitter` throws for an unhandled 'error' event, so a pool crash
+        // here would escape the test as an uncaught exception and fail the run.
+        connectSpy.mockRejectedValueOnce(new Error('server down'));
+        const pool = new NzPool({ ...baseConfig, min: 1, max: 1, idleTimeoutMillis: 0 });
+
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(pool.listenerCount('error')).toBe(0);
+        expect(pool.totalCount).toBe(0);
+
+        await pool.end();
+    });
+
+    test('still emits error to an attached listener on a warmup failure', async () => {
+        const warmupError = new Error('warmup failed with listener');
+        connectSpy.mockRejectedValueOnce(warmupError);
+        const pool = new NzPool({ ...baseConfig, min: 1, max: 1, idleTimeoutMillis: 0 });
+        const seen = [];
+        pool.on('error', (err) => seen.push(err));
+
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(seen).toEqual([warmupError]);
+
+        await pool.end();
+    });
+
+    test('retries a failed min warmup instead of staying below min forever', async () => {
+        jest.useFakeTimers();
+        try {
+            connectSpy.mockRejectedValueOnce(new Error('first attempt fails'));
+            const pool = new NzPool({ ...baseConfig, min: 1, max: 1, idleTimeoutMillis: 0 });
+
+            await jest.advanceTimersByTimeAsync(0);
+            expect(pool.totalCount).toBe(0);
+
+            // Backoff timer fires, the retry connects and the pool reaches min.
+            await jest.advanceTimersByTimeAsync(2000);
+            expect(pool.totalCount).toBe(1);
+            expect(pool.idleCount).toBe(1);
+
+            await pool.end();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test('end() cancels a pending min warmup retry', async () => {
+        jest.useFakeTimers();
+        try {
+            connectSpy.mockRejectedValueOnce(new Error('warmup fails before end'));
+            const pool = new NzPool({ ...baseConfig, min: 1, max: 1, idleTimeoutMillis: 0 });
+
+            await jest.advanceTimersByTimeAsync(0);
+            const ending = pool.end();
+            await jest.advanceTimersByTimeAsync(5000);
+            await ending;
+
+            expect(connectSpy).toHaveBeenCalledTimes(1);
+            expect(pool.totalCount).toBe(0);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
 });

@@ -111,6 +111,10 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
             case 'connection_timeout':
                 config.connectionTimeout = parsePositiveInt(value, 'connectionTimeout');
                 break;
+            case 'commandtimeout':
+            case 'command_timeout':
+                config.commandTimeout = parsePositiveInt(value, 'commandTimeout');
+                break;
             case 'appname':
             case 'application_name':
                 config.appName = value;

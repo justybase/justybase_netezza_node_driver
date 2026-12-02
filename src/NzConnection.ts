@@ -32,6 +32,32 @@ import createDebug from 'debug';
 const debug = createDebug('nz:connection');
 
 /**
+ * Validates a timeout given in seconds.
+ *
+ * A `NaN` timeout silently disabled the deadline: `setTimeout` fires
+ * immediately for `NaN`, but the comparison `timeout > 0` is false, so no timer
+ * was ever created. Rejecting the value makes the caller notice instead of
+ * getting an unbounded command. `0` deliberately means "no deadline" and is
+ * preserved.
+ */
+function validateTimeoutConfig(value: number, name: string): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new RangeError(`${name} must be a finite number of seconds; received ${String(value)}`);
+    }
+    if (value < 0) {
+        throw new RangeError(`${name} must be zero (disabled) or a positive number of seconds; received ${value}`);
+    }
+    return value;
+}
+
+/** Accepts only the TCP range Node will actually connect to. */
+function validatePort(port: number): void {
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new RangeError(`port must be an integer between 1 and 65535; received ${String(port)}`);
+    }
+}
+
+/**
  * Parse rows affected from Netezza CommandComplete message.
  * Netezza returns patterns like:
  * - "INSERT 0 1" (oid ignored, last number is row count)
@@ -81,7 +107,17 @@ export interface NzConnectionConfig {
      * Use this option only for testing or when you trust the network and server.
      */
     rejectUnauthorized?: boolean;
-    connectionTimeout?: number; // Connection timeout in seconds (default: 30)
+    /**
+     * Deadline for opening the socket and completing the handshake, in seconds
+     * (default: 10). Must be a positive integer; `0` disables the deadline.
+     * Also used as the deadline for a cancel request.
+     */
+    connectionTimeout?: number;
+    /**
+     * Default deadline for a command, in seconds (default: 30). `0` disables
+     * it. An individual `NzCommand.commandTimeout` overrides this value.
+     */
+    commandTimeout?: number;
     /** Application name reported to Netezza for Guardium audit / system table visibility */
     appName?: string;
     /** OS user name reported to Netezza */
@@ -301,7 +337,13 @@ class NzConnection extends EventEmitter {
         });
         this._external = new ExternalTableHandler(this._createExternalTableIO());
         if (this.config.connectionTimeout !== undefined) {
-            this.connectionTimeout = this.config.connectionTimeout;
+            this.connectionTimeout = validateTimeoutConfig(this.config.connectionTimeout, 'connectionTimeout');
+        }
+        if (this.config.commandTimeout !== undefined) {
+            this.commandTimeout = validateTimeoutConfig(this.config.commandTimeout, 'commandTimeout');
+        }
+        if (this.config.port !== undefined) {
+            validatePort(this.config.port);
         }
     }
 
@@ -350,9 +392,41 @@ class NzConnection extends EventEmitter {
         };
     }
 
+    /**
+     * Clears every piece of per-session protocol state.
+     *
+     * Called from `connect()` before a socket is opened, so an instance that
+     * faulted, timed out or was closed can be reused for a fresh session. The
+     * value caches are dropped too: they hold decoded values, which are
+     * independent of the session but would otherwise keep memory alive.
+     */
+    private _resetSessionState(): void {
+        this._protocolFaulted = false;
+        this._connected = false;
+        this._closing = false;
+        this._executing = false;
+        this._inTransaction = false;
+        this._discardRows = false;
+        this._batchRowCache = null;
+        this._batchRowCacheIndex = 0;
+        this._activeExecution = null;
+        this._intBufStart = 0;
+        this._intBufEnd = 0;
+        this._decoder.reset();
+    }
+
     async connect(): Promise<void> {
         return new Promise((resolve, reject) => {
             if (!this.config.host) return reject(new Error('Host is required'));
+            if (this._connected) return reject(new Error('Connection is already open'));
+
+            // A new socket means a new protocol stream: none of the previous
+            // session's state survives. Without this reset a protocol fault, an
+            // abandoned execution or half-read frame left the instance
+            // permanently unusable ("Connection protocol is invalid; reconnect
+            // is required" on every later command), because `_protocolFaulted`
+            // and the buffer cursors were only ever cleared by the constructor.
+            this._resetSessionState();
 
             let connectionTimedOut = false;
             let connectionTimer: NodeJS.Timeout | undefined;

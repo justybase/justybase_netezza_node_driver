@@ -100,6 +100,10 @@ class NzPool extends EventEmitter {
     private _removing: WeakSet<NzConnection> = new WeakSet();
     private _connecting: WeakSet<NzConnection> = new WeakSet();
     private _connectingRequests: WeakMap<NzConnection, PendingItem> = new WeakMap();
+    /** Pending retry for a failed `min` warmup connection, so a down server does not spin. */
+    private _minIdleRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    private _minIdleRetryDelayMs: number = 1000;
+    private static readonly MAX_MIN_IDLE_RETRY_DELAY_MS = 30000;
 
     private readonly _max: number;
     private readonly _min: number;
@@ -166,6 +170,23 @@ class NzPool extends EventEmitter {
     /** Number of connections that have exceeded their max lifetime */
     get expiredCount(): number {
         return this._clients.reduce((acc, c) => acc + (this._expired.has(c) ? 1 : 0), 0);
+    }
+
+    /**
+     * Emits `error` only when a listener is attached.
+     *
+     * `EventEmitter` throws for an unhandled `error` event, so a failed warmup
+     * connection (`min > 0`) or a background health check used to crash a
+     * process that never subscribed. Those failures are not actionable for a
+     * caller that already sees the checkout fail, so without a listener they
+     * are logged at debug level instead.
+     */
+    private _emitError(error: Error): void {
+        if (this.listenerCount('error') > 0) {
+            this.emit('error', error);
+            return;
+        }
+        debug('pool error with no listener attached', error);
     }
 
     private _isFull(): boolean {
@@ -317,6 +338,7 @@ class NzPool extends EventEmitter {
             });
         }
         this._ending = true;
+        this._clearMinIdleRetry();
         this._rejectPending(new Error('Cannot use a pool after calling end on the pool'));
 
         return new Promise<void>((resolve) => {
@@ -330,7 +352,10 @@ class NzPool extends EventEmitter {
     }
 
     private _ensureMinIdle(): void {
-        if (this._ending || this._ended) return;
+        if (this._ending || this._ended) {
+            this._clearMinIdleRetry();
+            return;
+        }
         while (this._clients.length < this._min && !this._isFull()) {
             this._createIdleClient();
         }
@@ -348,6 +373,8 @@ class NzPool extends EventEmitter {
             .connect()
             .then(() => {
                 this._connecting.delete(client);
+                this._minIdleRetryDelayMs = 1000;
+                this._clearMinIdleRetry();
                 if (this._ending || this._ended) {
                     this._remove(client);
                     return;
@@ -362,11 +389,43 @@ class NzPool extends EventEmitter {
                 debug('idle warmup client failed to connect', err);
                 this._clients = this._clients.filter((c) => c !== client);
                 this._useCount.delete(client);
-                this.emit('error', err);
+                this._emitError(err);
                 // A failed warmup client no longer occupies a pool slot. Wake
                 // queued callers so they can create a replacement connection.
                 this._pulseQueue();
+                this._scheduleMinIdleRetry();
             });
+    }
+
+    /**
+     * Retries a failed `min` warmup with exponential backoff.
+     *
+     * Without a retry, one failed warmup left the pool permanently below
+     * `min` while `_ensureMinIdle()` was only called from lifecycle paths.
+     * The timer is unref'd so it never keeps the process alive, and it stops
+     * once the pool ends or reaches `min`.
+     */
+    private _scheduleMinIdleRetry(): void {
+        if (this._ending || this._ended || this._min === 0) return;
+        if (this._minIdleRetryTimer !== undefined) return;
+        if (this._clients.length >= this._min) return;
+
+        const delay = this._minIdleRetryDelayMs;
+        this._minIdleRetryDelayMs = Math.min(delay * 2, NzPool.MAX_MIN_IDLE_RETRY_DELAY_MS);
+        const timer = setTimeout(() => {
+            this._minIdleRetryTimer = undefined;
+            if (this._ending || this._ended) return;
+            if (this._clients.length < this._min) this._ensureMinIdle();
+        }, delay);
+        if (timer.unref) timer.unref();
+        this._minIdleRetryTimer = timer;
+    }
+
+    private _clearMinIdleRetry(): void {
+        if (this._minIdleRetryTimer !== undefined) {
+            clearTimeout(this._minIdleRetryTimer);
+            this._minIdleRetryTimer = undefined;
+        }
     }
 
     private _attachClientLifecycle(client: NzConnection): void {
