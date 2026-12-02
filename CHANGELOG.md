@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session stays reusable, `max: 1` serializes transactions, and a probe
   survives a killed idle connection.
 
+### Tooling
+- `npm run bench:gate` runs the replay benchmark and compares every scenario
+  against `benchmarks/replay/baseline.json`. A scenario fails when it is more
+  than 20% and more than 3 ms slower in both the median and the fastest
+  sample; scenarios whose baseline is under 10 ms are reported but not
+  enforced, because timer noise there exceeds the budget. Verified to catch an
+  injected 3x slowdown (exit 1) and to pass on the clean build.
+
 ## [4.0.1] - 2026-12-02
 
 ### Fixed

@@ -61,7 +61,8 @@
     "test:debug:run": "cross-env DEBUG=nz:* jest --runInBand --config jest.config.js",
     "prepublishOnly": "npm run clean && npm run build && npm run check && npm run test:unit:run && npm run verify:package",
     "verify:package": "node scripts/verify-package.js",
-    "bench:replay": "node --expose-gc benchmarks/replay/replay_bench.js"
+    "bench:replay": "node --expose-gc benchmarks/replay/replay_bench.js",
+    "bench:gate": "node scripts/bench-gate.js"
   },
   "repository": {
     "type": "git",

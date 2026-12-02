@@ -1,0 +1,132 @@
+{
+  "node": "v24.22.3",
+  "samples": 15,
+  "scenarios": {
+    "dimdate/FullRead_GetValue": {
+      "medianMs": 5.518,
+      "minMs": 4.848,
+      "p95Ms": 7.51,
+      "rowsPerSec": 661870
+    },
+    "dimdate/FullDecode_NoGetValue": {
+      "medianMs": 4.53,
+      "minMs": 4.365,
+      "p95Ms": 8.702,
+      "rowsPerSec": 806181
+    },
+    "dimdate/FirstColumn": {
+      "medianMs": 5.42,
+      "minMs": 4.424,
+      "p95Ms": 7.699,
+      "rowsPerSec": 673763
+    },
+    "dimdate/Read1_Dispose": {
+      "medianMs": 1.249,
+      "minMs": 1.099,
+      "p95Ms": 2.19,
+      "rowsPerSec": 801
+    },
+    "dimdate/Read10_Dispose": {
+      "medianMs": 1.244,
+      "minMs": 1.04,
+      "p95Ms": 1.84,
+      "rowsPerSec": 8039
+    },
+    "dimdate/ForAwait_RowObjects": {
+      "medianMs": 8.732,
+      "minMs": 6.198,
+      "p95Ms": 11.626,
+      "rowsPerSec": 418241
+    },
+    "dimdate/Query_RowObjects": {
+      "medianMs": 7.063,
+      "minMs": 5.546,
+      "p95Ms": 12.958,
+      "rowsPerSec": 517061
+    },
+    "fact200k/FullRead_GetValue": {
+      "medianMs": 67.318,
+      "minMs": 59.934,
+      "p95Ms": 85.79,
+      "rowsPerSec": 2970974
+    },
+    "fact200k/FullDecode_NoGetValue": {
+      "medianMs": 58.262,
+      "minMs": 55.072,
+      "p95Ms": 92.779,
+      "rowsPerSec": 3432775
+    },
+    "fact200k/FirstColumn": {
+      "medianMs": 56.899,
+      "minMs": 50.407,
+      "p95Ms": 80.447,
+      "rowsPerSec": 3515025
+    },
+    "fact200k/Read1_Dispose": {
+      "medianMs": 8.531,
+      "minMs": 6.623,
+      "p95Ms": 10.315,
+      "rowsPerSec": 117
+    },
+    "fact200k/Read10_Dispose": {
+      "medianMs": 7.265,
+      "minMs": 6.525,
+      "p95Ms": 9.037,
+      "rowsPerSec": 1376
+    },
+    "fact200k/ForAwait_RowObjects": {
+      "medianMs": 99.994,
+      "minMs": 94.555,
+      "p95Ms": 126.137,
+      "rowsPerSec": 2000124
+    },
+    "fact200k/Query_RowObjects": {
+      "medianMs": 97.545,
+      "minMs": 85.238,
+      "p95Ms": 124.105,
+      "rowsPerSec": 2050334
+    },
+    "text50k/FullRead_GetValue": {
+      "medianMs": 30.522,
+      "minMs": 28.774,
+      "p95Ms": 41.123,
+      "rowsPerSec": 1638157
+    },
+    "text50k/FullDecode_NoGetValue": {
+      "medianMs": 30.739,
+      "minMs": 28.347,
+      "p95Ms": 43.857,
+      "rowsPerSec": 1626572
+    },
+    "text50k/FirstColumn": {
+      "medianMs": 29.698,
+      "minMs": 28.452,
+      "p95Ms": 34.242,
+      "rowsPerSec": 1683598
+    },
+    "text50k/Read1_Dispose": {
+      "medianMs": 3.552,
+      "minMs": 3.149,
+      "p95Ms": 4.834,
+      "rowsPerSec": 281
+    },
+    "text50k/Read10_Dispose": {
+      "medianMs": 3.411,
+      "minMs": 3.051,
+      "p95Ms": 4.725,
+      "rowsPerSec": 2932
+    },
+    "text50k/ForAwait_RowObjects": {
+      "medianMs": 41.457,
+      "minMs": 40.22,
+      "p95Ms": 44.842,
+      "rowsPerSec": 1206081
+    },
+    "text50k/Query_RowObjects": {
+      "medianMs": 37.872,
+      "minMs": 34.62,
+      "p95Ms": 49.142,
+      "rowsPerSec": 1320240
+    }
+  }
+}
