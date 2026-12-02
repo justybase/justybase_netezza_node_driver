@@ -489,3 +489,45 @@ describeNz('Additional Smoke Tests - Parameter binding', () => {
         expect(after.rows[0].V).toBe('kept');
     });
 });
+
+describeNz('Additional Smoke Tests - Hostile column names', () => {
+    let conn;
+
+    beforeAll(async () => {
+        conn = new NzConnection(config);
+        await conn.connect();
+    });
+
+    afterAll(async () => {
+        if (conn) await conn.close();
+    });
+
+    test('columns named __proto__, constructor and toString stay own properties', async () => {
+        // A plain `obj['__proto__'] = value` changes the prototype instead of
+        // storing the column, so the value disappeared from the row.
+        const result = await conn.query(
+            'SELECT 1 AS "__proto__", 2 AS "constructor", 3 AS "toString", 4 AS NORMAL'
+        );
+        const row = result.rows[0];
+
+        expect(Object.prototype.hasOwnProperty.call(row, '__proto__')).toBe(true);
+        expect(row['__proto__']).toBe(1);
+        expect(row.constructor).toBe(2);
+        expect(row.toString).toBe(3);
+        expect(row.NORMAL).toBe(4);
+        expect(Object.keys(row)).toEqual(['__proto__', 'constructor', 'toString', 'NORMAL']);
+        expect(JSON.stringify(row)).toBe('{"__proto__":1,"constructor":2,"toString":3,"NORMAL":4}');
+    });
+
+    test('getOrdinal and getValueByName resolve __proto__', async () => {
+        const reader = await conn.executeReader(conn.createCommand('SELECT 5 AS "__proto__", 6 AS B'));
+        try {
+            await reader.read();
+            expect(reader.getOrdinal('__proto__')).toBe(0);
+            expect(reader.getValueByName('__proto__')).toBe(5);
+            expect(reader.getRowObject()['__proto__']).toBe(5);
+        } finally {
+            await reader.close();
+        }
+    });
+});

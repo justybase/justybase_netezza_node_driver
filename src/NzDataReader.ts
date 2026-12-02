@@ -139,7 +139,12 @@ class NzDataReader<TRow = QueryResultRow> {
     currentRow: RowValues<TRow> | null = null;
     closed: boolean = false;
 
-    private _nameIndex: Record<string, number> = {};
+    /**
+     * Column name -> ordinal. A `Map` (not `{}`) because a column can be named
+     * `__proto__`, which is not an own property on a plain object and would
+     * silently resolve to `Object.prototype` instead of an ordinal.
+     */
+    private _nameIndex: Map<string, number> = new Map();
     private _pendingColumns: ColumnDescription[] | null = null;
     private _pendingNullability: boolean[] | null = null;
     private _isFinished: boolean = false;
@@ -176,10 +181,10 @@ class NzDataReader<TRow = QueryResultRow> {
     }
 
     private _initNameIndex(): void {
-        this._nameIndex = {};
+        this._nameIndex = new Map();
         if (this.columnDescriptions) {
             for (let i = 0; i < this.columnDescriptions.length; i++) {
-                this._nameIndex[this.columnDescriptions[i].name.toLowerCase()] = i;
+                this._nameIndex.set(this.columnDescriptions[i].name.toLowerCase(), i);
             }
         }
     }
@@ -691,7 +696,7 @@ class NzDataReader<TRow = QueryResultRow> {
     }
 
     getOrdinal(name: string): number {
-        const idx = this._nameIndex[name.toLowerCase()];
+        const idx = this._nameIndex.get(name.toLowerCase());
         if (idx === undefined) {
             throw new Error(`Column '${name}' not found`);
         }
@@ -811,7 +816,21 @@ class NzDataReader<TRow = QueryResultRow> {
         if (!this.currentRow) return null;
         const obj: Record<string, unknown> = {};
         for (let i = 0; i < this._columnNames.length; i++) {
-            obj[this._columnNames[i]] = this.currentRow[i];
+            const name = this._columnNames[i];
+            const value = this.currentRow[i];
+            // A plain assignment to `__proto__` changes the object's prototype
+            // and drops the column instead of storing it, so define it as an
+            // ordinary own property.
+            if (name === '__proto__') {
+                Object.defineProperty(obj, name, {
+                    value,
+                    enumerable: true,
+                    writable: true,
+                    configurable: true,
+                });
+            } else {
+                obj[name] = value;
+            }
         }
         return obj as unknown as Row;
     }

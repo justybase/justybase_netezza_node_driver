@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A column named `__proto__` disappeared from `getRowObject()` and
+  `getOrdinal('__proto__')` returned `Object.prototype` instead of an ordinal.
+  The name index was a plain object, so `index['__proto__']` resolved through
+  the prototype, and assigning `obj['__proto__'] = value` replaced the row
+  object's prototype instead of storing the column. The index is now a `Map`
+  and the column is defined as an ordinary own property. `constructor` and
+  `toString` columns are unaffected either way, but are covered by tests.
 - Buffer parameters were emitted as PostgreSQL `E'\x..'` escapes. Netezza
   rejects that syntax (`parser_typecast_constant: error reading type 'E'`), so
   binding a `Buffer` always failed. The driver now emits the `x'<hex>'` binary
@@ -25,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Tests
 - `tests/SqlParameters.unit.test.js` covers the binary literal, NUL rejection,
   backslash handling and nested comments.
+- `tests/NzDataReader.names.unit.test.js` covers `__proto__`, `constructor` and
+  `toString` column names for the ordinal index and row objects.
 - `tests/AdditionalSmokeTests.smoke.test.js` verifies the same behaviour
   against a live appliance, including that a rejected NUL leaves the
   connection usable.
