@@ -100,6 +100,10 @@ class NzPool extends EventEmitter {
     private _removing: WeakSet<NzConnection> = new WeakSet();
     private _connecting: WeakSet<NzConnection> = new WeakSet();
     private _connectingRequests: WeakMap<NzConnection, PendingItem> = new WeakMap();
+    /** Max-lifetime timers, so `_remove()` can clear them. */
+    private _lifetimeTimers: WeakMap<NzConnection, ReturnType<typeof setTimeout>> = new WeakMap();
+    /** In-flight `close()` calls, so `end()` resolves only once sockets are gone. */
+    private _pendingCloses: Set<Promise<void>> = new Set();
     /** Pending retry for a failed `min` warmup connection, so a down server does not spin. */
     private _minIdleRetryTimer: ReturnType<typeof setTimeout> | undefined;
     private _minIdleRetryDelayMs: number = 1000;
@@ -380,8 +384,9 @@ class NzPool extends EventEmitter {
                     return;
                 }
                 this._attachClientLifecycle(client);
+                this._armLifetimeTimer(client);
                 this.emit('connect', client);
-                this._idle.push({ client, timeoutId: undefined });
+                this._pushIdle(client);
                 this._pulseQueue();
             })
             .catch((err: Error) => {
@@ -428,6 +433,32 @@ class NzPool extends EventEmitter {
         }
     }
 
+    /**
+     * Arms the max-lifetime timer for a client.
+     *
+     * Shared by the checked-out and warmup creation paths: a `min`-warmup
+     * connection never armed one, so it lived forever. The timer is tracked so
+     * `_remove()` can clear it instead of retaining the client.
+     */
+    private _armLifetimeTimer(client: NzConnection): void {
+        if (this._maxLifetimeSeconds <= 0) return;
+
+        const lifetimeTimer = setTimeout(() => {
+            debug('marking client as expired due to max lifetime');
+            this._lifetimeTimers.delete(client);
+            this._expired.add(client);
+            // If idle, force acquire and release to trigger removal
+            const idleIdx = this._idle.findIndex((item) => item.client === client);
+            if (idleIdx !== -1) {
+                const removed = this._idle.splice(idleIdx, 1)[0];
+                if (removed.timeoutId) clearTimeout(removed.timeoutId);
+                this._remove(client, () => this._pulseQueue());
+            }
+        }, this._maxLifetimeSeconds * 1000);
+        if (lifetimeTimer.unref) lifetimeTimer.unref();
+        this._lifetimeTimers.set(client, lifetimeTimer);
+    }
+
     private _attachClientLifecycle(client: NzConnection): void {
         const onDead = () => {
             if (this._removing.has(client)) return;
@@ -467,6 +498,18 @@ class NzPool extends EventEmitter {
             }
             // If no more clients, we're done
             if (!this._clients.length) {
+                if (this._pendingCloses.size > 0) {
+                    // The clients are removed from the pool, but their sockets
+                    // may still be closing. `end()` must not resolve before
+                    // that: a caller that awaits `end()` expects a closed pool.
+                    void Promise.allSettled([...this._pendingCloses]).then(() => {
+                        if (this._ending && !this._ended && this._clients.length === 0) {
+                            this._ended = true;
+                            if (this._endCallback) this._endCallback();
+                        }
+                    });
+                    return;
+                }
                 this._ended = true;
                 if (this._endCallback) this._endCallback();
             }
@@ -532,7 +575,7 @@ class NzPool extends EventEmitter {
                 this._connectingRequests.delete(client);
                 if (tid) clearTimeout(tid);
 
-                if (!this._clients.includes(client) || pendingItem.timedOut) {
+                if (!this._clients.includes(client)) {
                     // A timeout, pool shutdown, or another lifecycle event may
                     // have removed the client while connect() was still pending.
                     // Never hand that connection to a caller after removal.
@@ -552,23 +595,21 @@ class NzPool extends EventEmitter {
                     return;
                 }
 
+                if (pendingItem.timedOut) {
+                    // The caller that requested this connection gave up while it
+                    // was still establishing. The connection itself is healthy
+                    // but has no owner; returning it to the idle queue lets the
+                    // next checkout use it. Leaving it checked out would keep
+                    // the slot occupied forever, so a pool with `max: 1` would
+                    // never hand out another connection and `end()` would hang.
+                    this._attachClientLifecycle(client);
+                    this._pushIdle(client);
+                    return;
+                }
+
                 this._attachClientLifecycle(client);
 
-                // Set up max lifetime timer
-                if (this._maxLifetimeSeconds > 0) {
-                    const lifetimeTimer = setTimeout(() => {
-                        debug('marking client as expired due to max lifetime');
-                        this._expired.add(client);
-                        // If idle, force acquire and release to trigger removal
-                        const idleIdx = this._idle.findIndex((item) => item.client === client);
-                        if (idleIdx !== -1) {
-                            const removed = this._idle.splice(idleIdx, 1)[0];
-                            if (removed.timeoutId) clearTimeout(removed.timeoutId);
-                            this._remove(client, () => this._pulseQueue());
-                        }
-                    }, this._maxLifetimeSeconds * 1000);
-                    if (lifetimeTimer.unref) lifetimeTimer.unref();
-                }
+                this._armLifetimeTimer(client);
 
                 this._acquireClient(client, pendingItem, true);
             })
@@ -601,7 +642,10 @@ class NzPool extends EventEmitter {
         let released = false;
         const release = (err?: Error) => {
             if (released) {
-                throw new Error('Release called on client which has already been released to the pool.');
+                // Releasing twice must never throw: the callback usually runs in
+                // a `finally`, where a throw would mask the real error.
+                debug('release called twice on the same client; ignoring');
+                return;
             }
             released = true;
             this._release(client, err);
@@ -634,6 +678,23 @@ class NzPool extends EventEmitter {
             if (useCount >= this._maxUses) {
                 debug('remove expended client');
             }
+            this._remove(client, () => {
+                this._ensureMinIdle();
+                this._pulseQueue();
+            });
+            return;
+        }
+
+        // A connection returned while a reader still owns the protocol stream
+        // or after a frame boundary was lost must not go back to the idle
+        // queue: the next checkout would either collide with the in-flight
+        // command ("Connection is already executing a command") or read a
+        // desynchronised stream.
+        if (client.isBusy || client.protocolFaulted) {
+            debug('removing busy or protocol-faulted client on release', {
+                busy: client.isBusy,
+                faulted: client.protocolFaulted,
+            });
             this._remove(client, () => {
                 this._ensureMinIdle();
                 this._pulseQueue();
@@ -740,9 +801,22 @@ class NzPool extends EventEmitter {
         this._clients = this._clients.filter((c) => c !== client);
         this._useCount.delete(client);
 
+        // A lifetime timer that outlives its client would retain the connection
+        // (and its decoder) until the full maxLifetimeSeconds elapses.
+        const lifetimeTimer = this._lifetimeTimers.get(client);
+        if (lifetimeTimer !== undefined) {
+            clearTimeout(lifetimeTimer);
+            this._lifetimeTimers.delete(client);
+        }
+
         // Close the connection
-        void client.close().catch(() => {
+        const closePromise = client.close().catch(() => {
             // Ignore close errors
+        });
+        this._pendingCloses.add(closePromise);
+        void closePromise.finally(() => {
+            this._pendingCloses.delete(closePromise);
+            if (this._ending) this._pulseQueue();
         });
 
         this.emit('remove', client);

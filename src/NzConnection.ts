@@ -509,37 +509,39 @@ class NzConnection extends EventEmitter {
         const timeoutSeconds = this.connectionTimeout || 10;
         return new Promise((resolve, reject) => {
             const socket = new net.Socket();
+            let settled = false;
+            let timer: NodeJS.Timeout | undefined;
 
-            const timer = setTimeout(() => {
-                debug('Cancel socket timeout after', timeoutSeconds, 'seconds');
-                socket.destroy();
-                reject(new NzTimeoutError(`Cancel connection timeout after ${timeoutSeconds} seconds`));
-            }, timeoutSeconds * 1000);
-
-            const cleanup = () => {
-                clearTimeout(timer);
+            // One deadline covers the whole cancel request: connecting, writing
+            // and waiting for the server to close. The previous code cleared
+            // the timer once the socket connected, so a server that accepted
+            // the cancel connection but never closed it left the promise (and
+            // the socket) pending forever.
+            const settle = (err?: Error) => {
+                if (settled) return;
+                settled = true;
+                if (timer) clearTimeout(timer);
                 socket.removeAllListeners();
+                socket.destroy();
+                if (err) reject(err);
+                else resolve();
             };
 
-            socket.on('error', (err) => {
-                cleanup();
-                debug('Cancel socket error', err);
-                reject(err);
-            });
-            socket.setTimeout(timeoutSeconds * 1000, () => {
-                cleanup();
-                socket.destroy();
-                reject(new NzTimeoutError(`Cancel connection timeout after ${timeoutSeconds} seconds`));
-            });
-            socket.connect(this.config.port || 5480, this.config.host, () => {
-                cleanup();
+            timer = setTimeout(() => {
+                debug('Cancel request timeout after', timeoutSeconds, 'seconds');
+                settle(new NzTimeoutError(`Cancel connection timeout after ${timeoutSeconds} seconds`));
+            }, timeoutSeconds * 1000);
 
-                // Check again right before sending — the command may have finished since connect started.
+            socket.on('error', (err) => {
+                debug('Cancel socket error', err);
+                settle(err);
+            });
+
+            socket.connect(this.config.port || 5480, this.config.host, () => {
+                // Check right before sending — the command may have finished since connect started.
                 if (internalGen !== undefined && internalGen !== this._commandGeneration) {
                     debug('Stale cancel after connect — generation mismatch, discarding socket');
-                    socket.end();
-                    socket.destroy();
-                    resolve();
+                    settle();
                     return;
                 }
 
@@ -550,9 +552,8 @@ class NzConnection extends EventEmitter {
                 PGUtil.writeInt32(buf, this._backendSecretKey, 12);
 
                 socket.write(buf, () => {});
-                socket.on('close', () => resolve());
-                socket.on('end', () => resolve());
-                socket.on('error', () => resolve());
+                socket.on('close', () => settle());
+                socket.on('end', () => settle());
             });
         });
     }
@@ -610,6 +611,16 @@ class NzConnection extends EventEmitter {
         this._socket = null;
         this._stream = null;
         this._closing = false;
+    }
+
+    /** True when a protocol frame boundary was lost and a reconnect is required. */
+    get protocolFaulted(): boolean {
+        return this._protocolFaulted;
+    }
+
+    /** True while a command or reader still owns the protocol stream. */
+    get isBusy(): boolean {
+        return this._executing;
     }
 
     private async _waitForActiveExecution(): Promise<void> {
@@ -714,26 +725,31 @@ class NzConnection extends EventEmitter {
     async query<T = QueryResultRow>(sql: string, params?: unknown[]): Promise<QueryResult<T>> {
         const cmd = this.createCommand(sql, params);
         const reader = await this.executeReader(cmd);
+        const rows: T[] = [];
         try {
-            const rows: T[] = [];
             while (await reader.read()) {
                 rows.push(reader.getRowObject() as unknown as T);
             }
-            const fields = (reader.columnDescriptions || []).map((c) => ({
-                name: c.name,
-                dataTypeID: c.typeOid,
-                dataTypeSize: c.typeLen,
-                dataTypeModifier: c.typeMod,
-            }));
-            return {
-                rows,
-                rowCount: cmd._recordsAffected >= 0 ? cmd._recordsAffected : rows.length,
-                fields,
-                notices: [...cmd.notices],
-            } satisfies QueryResult<T>;
         } finally {
+            // Drains up to ReadyForQuery, which is where a late NoticeResponse
+            // can still arrive. Notices are collected below, after the drain,
+            // so they are not silently dropped.
             await reader.close();
         }
+
+        const fields = (reader.columnDescriptions || []).map((c) => ({
+            name: c.name,
+            dataTypeID: c.typeOid,
+            dataTypeSize: c.typeLen,
+            dataTypeModifier: c.typeMod,
+        }));
+
+        return {
+            rows,
+            rowCount: cmd._recordsAffected >= 0 ? cmd._recordsAffected : rows.length,
+            fields,
+            notices: [...cmd.notices],
+        } satisfies QueryResult<T>;
     }
 
     private async _skipBytes(n: number): Promise<void> {

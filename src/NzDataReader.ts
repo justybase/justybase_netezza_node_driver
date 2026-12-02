@@ -837,6 +837,7 @@ class NzDataReader<TRow = QueryResultRow> {
     async close(): Promise<void> {
         if (!this.closed) {
             this.closed = true;
+            let drainError: unknown = null;
             if (!this._isFinished && this.generator) {
                 // The protocol requires reading up to ReadyForQuery, but rows
                 // nobody will read only need to be skipped, not decoded.
@@ -848,14 +849,18 @@ class NzDataReader<TRow = QueryResultRow> {
                         }
                         if (val.type === 'ReadyForQuery') break;
                     }
-                } catch {
-                    // ignore
+                } catch (err) {
+                    // A protocol fault during the drain means the socket is out
+                    // of sync. Swallowing it would let a pool return the broken
+                    // connection to the idle queue as if the query succeeded.
+                    drainError = err;
                 }
             }
             if (this.releaseCallback) {
                 this.releaseCallback();
                 this.releaseCallback = null;
             }
+            if (drainError !== null) throw drainError;
         }
     }
 

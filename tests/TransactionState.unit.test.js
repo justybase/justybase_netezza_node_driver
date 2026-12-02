@@ -101,6 +101,29 @@ describe('parseTransactionState', () => {
         expect(parseTransactionState(sql)).toEqual({ state: false, hadStart: false });
     });
 
+    test.each([
+        ['ROLLBACK TO SAVEPOINT sp1'],
+        ['ROLLBACK TO sp1'],
+        ['rollback to savepoint sp1'],
+        ['ABORT TO SAVEPOINT sp1'],
+        ['SAVEPOINT sp1'],
+        ['RELEASE SAVEPOINT sp1'],
+    ])('%s keeps the transaction open', (sql) => {
+        // A savepoint unwind does not end the transaction. Reporting it as an
+        // end made NzPool skip rollback-on-release and leak uncommitted data
+        // into the next checkout.
+        expect(parseTransactionState(sql)).toEqual({ state: null, hadStart: false });
+        expect(parseTransactionState(`BEGIN; ${sql}`)).toEqual({ state: true, hadStart: true });
+    });
+
+    test('a savepoint unwind in the middle of a batch does not close it', () => {
+        expect(parseTransactionState('BEGIN; ROLLBACK TO SAVEPOINT sp1; COMMIT')).toEqual({
+            state: false,
+            hadStart: true,
+        });
+        expect(parseTransactionState('BEGIN; ROLLBACK TO SAVEPOINT sp1')).toEqual({ state: true, hadStart: true });
+    });
+
     test('returns null for ordinary statements', () => {
         expect(parseTransactionState('SELECT 1')).toEqual({ state: null, hadStart: false });
         expect(parseTransactionState('')).toEqual({ state: null, hadStart: false });

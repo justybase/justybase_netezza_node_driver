@@ -36,6 +36,61 @@ function createReader(items, options = {}) {
 }
 
 describe('NzDataReader CommandComplete result boundaries', () => {
+    test('close() surfaces a protocol fault during the drain instead of swallowing it', async () => {
+        // A broken socket must not be reported as a successful close, otherwise
+        // a pool returns the desynchronised connection to the idle queue.
+        const { NzProtocolError } = require('../dist/cjs/protocol/ProtocolLength');
+        let releaseCount = 0;
+
+        async function* failingDrainGenerator() {
+            yield { type: 'CommandComplete' };
+            throw new NzProtocolError('Connection protocol out of sync during drain');
+        }
+
+        const reader = new NzDataReader(
+            new MockNzCommand(),
+            failingDrainGenerator(),
+            [INT_COLUMN],
+            null,
+            () => {
+                releaseCount++;
+            },
+            null
+        );
+
+        // Consume the CommandComplete so close() has to drain the rest.
+        await expect(reader.read()).resolves.toBe(false);
+        await expect(reader.close()).rejects.toThrow(/out of sync/);
+
+        // The release callback must still run so the connection is not stuck.
+        expect(releaseCount).toBe(1);
+        expect(reader.isClosed).toBe(true);
+    });
+
+    test('close() collects notices that arrive during the drain', async () => {
+        const command = new MockNzCommand();
+
+        async function* lateNoticeGenerator() {
+            yield { type: 'CommandComplete' };
+            yield { type: 'NoticeResponse', message: 'late notice' };
+            yield { type: 'ReadyForQuery' };
+        }
+
+        const reader = new NzDataReader(
+            command,
+            lateNoticeGenerator(),
+            [INT_COLUMN],
+            null,
+            null,
+            null
+        );
+
+        await expect(reader.read()).resolves.toBe(false);
+        await reader.close();
+
+        expect(command._notices).toEqual(['late notice']);
+    });
+
     test('read resolves at CommandComplete without waiting for ReadyForQuery', async () => {
         const readyForQuery = createDeferred();
         let releaseCount = 0;

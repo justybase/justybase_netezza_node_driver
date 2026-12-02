@@ -17,8 +17,19 @@
  */
 export const TRANSACTION_START_KEYWORD = /^(?:begin|start\s+transaction)\b/i;
 
-/** A statement that ends an explicit transaction (`END`/`ABORT` are COMMIT/ROLLBACK synonyms). */
+/**
+ * A statement that ends an explicit transaction (`END`/`ABORT` are COMMIT/ROLLBACK synonyms).
+ *
+ * `ROLLBACK TO [SAVEPOINT] name` is deliberately excluded: it unwinds to a
+ * savepoint but leaves the transaction open, so treating it as an end let
+ * `NzPool` skip its rollback-on-release and hand uncommitted data to the next
+ * checkout. Only a bare `ROLLBACK` (optionally followed by a comment or the end
+ * of the statement) closes the transaction.
+ */
 export const TRANSACTION_END_KEYWORD = /^(?:commit|rollback|end|abort)\b/i;
+
+/** `ROLLBACK`/`ABORT` followed by `TO [SAVEPOINT]`, i.e. a savepoint unwind. */
+const ROLLBACK_TO_SAVEPOINT = /^(?:rollback|abort)\s+to\b/i;
 
 const BEGIN_PROC = /^begin_proc\b/i;
 const END_PROC = /\bend_proc\b/i;
@@ -156,6 +167,9 @@ export function parseTransactionState(sql: string): TransactionState {
         if (TRANSACTION_START_KEYWORD.test(text)) {
             state = true;
             hadStart = true;
+        } else if (ROLLBACK_TO_SAVEPOINT.test(text)) {
+            // Unwinds to a savepoint but keeps the transaction open.
+            continue;
         } else if (TRANSACTION_END_KEYWORD.test(text)) state = false;
     }
     return { state, hadStart };

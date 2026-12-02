@@ -43,7 +43,7 @@ describe('NzPool lifecycle', () => {
         expect(closeSpy).toHaveBeenCalledTimes(1);
     });
 
-    test('removes a client released with an error and rejects a second release', async () => {
+    test('removes a client released with an error and ignores a second release', async () => {
         const pool = new NzPool({ ...baseConfig, max: 1, idleTimeoutMillis: 0 });
         const { release } = await pool.connect();
         const error = new Error('command failed');
@@ -52,7 +52,40 @@ describe('NzPool lifecycle', () => {
         expect(pool.totalCount).toBe(0);
         expect(pool.idleCount).toBe(0);
         expect(closeSpy).toHaveBeenCalledTimes(1);
-        expect(() => release()).toThrow('already been released');
+
+        // A second release is a no-op, not a throw: release() is normally called
+        // from `finally`, where throwing would mask the original error.
+        expect(() => release()).not.toThrow();
+        expect(pool.totalCount).toBe(0);
+
+        await pool.end();
+    });
+
+    test('removes a client released while a reader still owns the protocol stream', async () => {
+        const pool = new NzPool({ ...baseConfig, max: 1, idleTimeoutMillis: 0 });
+        const { client, release } = await pool.connect();
+
+        // `_executing` stays true until the reader is closed, so the session is
+        // not safe to hand to the next caller.
+        client._executing = true;
+        release();
+
+        expect(pool.totalCount).toBe(0);
+        expect(pool.idleCount).toBe(0);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+
+        await pool.end();
+    });
+
+    test('removes a protocol-faulted client on release instead of idling it', async () => {
+        const pool = new NzPool({ ...baseConfig, max: 1, idleTimeoutMillis: 0 });
+        const { client, release } = await pool.connect();
+
+        client._protocolFaulted = true;
+        release();
+
+        expect(pool.totalCount).toBe(0);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
 
         await pool.end();
     });
@@ -216,5 +249,99 @@ describe('NzPool lifecycle', () => {
         } finally {
             jest.useRealTimers();
         }
+    });
+
+    test('arms maxLifetimeSeconds for min warmup connections too', async () => {
+        jest.useFakeTimers();
+        try {
+            const pool = new NzPool({
+                ...baseConfig,
+                min: 1,
+                max: 1,
+                idleTimeoutMillis: 0,
+                maxLifetimeSeconds: 60,
+            });
+
+            await jest.advanceTimersByTimeAsync(0);
+            expect(pool.idleCount).toBe(1);
+            expect(pool.totalCount).toBe(1);
+
+            // The warmup connection must expire like a checked-out one.
+            await jest.advanceTimersByTimeAsync(61_000);
+            expect(pool.totalCount).toBe(0);
+
+            await pool.end();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test('end() resolves only after the client sockets have closed', async () => {
+        let resolveClose;
+        closeSpy.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    resolveClose = resolve;
+                })
+        );
+
+        const pool = new NzPool({ ...baseConfig, max: 1, idleTimeoutMillis: 0 });
+        const { release } = await pool.connect();
+        release();
+
+        let ended = false;
+        const ending = pool.end().then(() => {
+            ended = true;
+        });
+
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(ended).toBe(false);
+        expect(pool.totalCount).toBe(0);
+
+        resolveClose();
+        await ending;
+        expect(ended).toBe(true);
+    });
+
+    test('frees the slot when a queued checkout times out during a slow connect', async () => {        const pool = new NzPool({
+            ...baseConfig,
+            max: 1,
+            idleTimeoutMillis: 0,
+            connectionTimeoutMillis: 30,
+        });
+
+        const first = await pool.connect();
+        const queued = pool.connect();
+
+        // The only client dies while a request waits, so the queue pulse starts
+        // a replacement connection for that request. Make that connect slower
+        // than the queued deadline: the caller times out first.
+        let resolveSlowConnect;
+        connectSpy.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    resolveSlowConnect = resolve;
+                })
+        );
+        first.client.emit('error', new Error('socket died while queued'));
+
+        await expect(queued).rejects.toThrow('Timeout exceeded when trying to connect');
+
+        // The late handshake must not leave an ownerless client in `_clients`:
+        // that slot would make the pool permanently full and hang every later
+        // checkout. A healthy connection with no owner belongs back in idle.
+        resolveSlowConnect();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(pool.totalCount).toBe(1);
+        expect(pool.idleCount).toBe(1);
+        expect(pool.waitingCount).toBe(0);
+
+        // The slot is actually usable again, which is what the bug prevented.
+        const next = await pool.connect();
+        next.release();
+        expect(pool.totalCount).toBe(1);
+
+        await pool.end();
     });
 });
