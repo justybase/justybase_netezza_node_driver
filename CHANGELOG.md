@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Subpath entry points: `@justybase/netezza-driver/pool`,
+  `/metadata`, `/types` and `/errors`. Each resolves in both ESM and CommonJS
+  with per-condition declarations, and re-exports the same objects as the root,
+  so importing a subpath does not create a second copy of the module. The
+  barrels are type-only re-exports plus the classes/functions they wrap, so no
+  implementation code is duplicated in the tarball.
+- `npm run verify:package` now loads every subpath through both `require` and
+  `import` and checks the expected exports, so a missing file or a broken
+  `exports` entry fails before publishing.
+- `tests/types/subpath-exports.test-d.ts` compiles against the package
+  specifiers (self-reference), which exercises the real `exports` map instead of
+  relative paths into `dist`.
 - `pool.transaction(fn)` runs `fn` inside `BEGIN`/`COMMIT` on a pooled
   connection, rolls back on failure, and always releases the connection. A
   successful rollback keeps the connection in the pool; only an unknown

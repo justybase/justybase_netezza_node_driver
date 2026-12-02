@@ -18,6 +18,50 @@
       },
       "default": "./dist/cjs/index.js"
     },
+    "./pool": {
+      "import": {
+        "types": "./dist/esm/pool.d.ts",
+        "default": "./dist/esm/pool.js"
+      },
+      "require": {
+        "types": "./dist/cjs/pool.d.ts",
+        "default": "./dist/cjs/pool.js"
+      },
+      "default": "./dist/cjs/pool.js"
+    },
+    "./metadata": {
+      "import": {
+        "types": "./dist/esm/metadata.d.ts",
+        "default": "./dist/esm/metadata.js"
+      },
+      "require": {
+        "types": "./dist/cjs/metadata.d.ts",
+        "default": "./dist/cjs/metadata.js"
+      },
+      "default": "./dist/cjs/metadata.js"
+    },
+    "./types": {
+      "import": {
+        "types": "./dist/esm/types.d.ts",
+        "default": "./dist/esm/types.js"
+      },
+      "require": {
+        "types": "./dist/cjs/types.d.ts",
+        "default": "./dist/cjs/types.js"
+      },
+      "default": "./dist/cjs/types.js"
+    },
+    "./errors": {
+      "import": {
+        "types": "./dist/esm/errors.d.ts",
+        "default": "./dist/esm/errors.js"
+      },
+      "require": {
+        "types": "./dist/cjs/errors.d.ts",
+        "default": "./dist/cjs/errors.js"
+      },
+      "default": "./dist/cjs/errors.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

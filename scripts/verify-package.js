@@ -27,7 +27,34 @@ const REQUIRED = [
     'dist/esm/index.js',
     'dist/esm/index.d.ts',
     'dist/esm/package.json',
+    // Subpath entry points: `exports` points at these, so a missing file turns
+    // an import of `@justybase/netezza-driver/pool` into a runtime failure that
+    // no compile-time check catches.
+    'dist/cjs/pool.js',
+    'dist/cjs/pool.d.ts',
+    'dist/esm/pool.js',
+    'dist/esm/pool.d.ts',
+    'dist/cjs/metadata.js',
+    'dist/cjs/metadata.d.ts',
+    'dist/esm/metadata.js',
+    'dist/esm/metadata.d.ts',
+    'dist/cjs/types.js',
+    'dist/cjs/types.d.ts',
+    'dist/esm/types.js',
+    'dist/esm/types.d.ts',
+    'dist/cjs/errors.js',
+    'dist/cjs/errors.d.ts',
+    'dist/esm/errors.js',
+    'dist/esm/errors.d.ts',
 ];
+
+/** Subpaths that must resolve in both module systems, and the names each must export. */
+const SUBPATHS = {
+    './pool': ['NzPool'],
+    './metadata': ['NzMetadata', 'buildTableDdl', 'quoteIdentifier'],
+    './types': ['NzDate', 'NzTimestamp', 'NzTime'],
+    './errors': ['NzDatabaseError', 'NzTimeoutError', 'NzProtocolError'],
+};
 
 const FORBIDDEN = [/^src\//, /^tests\//, /^tools\//, /^benchmarks\//, /^examples\//, /^\.github\//];
 
@@ -40,6 +67,49 @@ function npmCliPath() {
     const candidate = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
     if (fs.existsSync(candidate)) return candidate;
     return null;
+}
+
+/**
+ * Loads a subpath entry point and checks the exported names.
+ *
+ * This runs CJS and ESM in child processes rather than importing here: the
+ * script itself is CommonJS, and the ESM check must exercise the real
+ * `import` condition of the `exports` map, not `require`.
+ */
+function verifySubpath(subpath, expectedNames) {
+    const specifier = `@justybase/netezza-driver/${subpath.slice(2)}`;
+    const errors = [];
+
+    const cjsScript = `
+        const mod = require(${JSON.stringify(specifier)});
+        const missing = ${JSON.stringify(expectedNames)}.filter((name) => mod[name] === undefined);
+        if (missing.length) { console.error('missing exports: ' + missing.join(',')); process.exit(1); }
+        console.log('ok');
+    `;
+    const esmScript = `
+        import * as mod from ${JSON.stringify(specifier)};
+        const missing = ${JSON.stringify(expectedNames)}.filter((name) => mod[name] === undefined);
+        if (missing.length) { console.error('missing exports: ' + missing.join(',')); process.exit(1); }
+        console.log('ok');
+    `;
+
+    for (const [label, args] of [
+        ['require', ['-e', cjsScript]],
+        ['import', ['--input-type=module', '-e', esmScript]],
+    ]) {
+        try {
+            execFileSync(process.execPath, args, {
+                cwd: root,
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+            });
+        } catch (error) {
+            const stderr = (error.stderr || '').toString().trim().split('\n')[0];
+            errors.push(`${specifier} failed to load via ${label}${stderr ? `: ${stderr}` : ''}`);
+        }
+    }
+
+    return errors;
 }
 
 function main() {
@@ -66,6 +136,10 @@ function main() {
 
     for (const required of REQUIRED) {
         if (!files.has(required)) errors.push(`missing from the tarball: ${required}`);
+    }
+
+    for (const [subpath, expected] of Object.entries(SUBPATHS)) {
+        errors.push(...verifySubpath(subpath, expected));
     }
 
     for (const file of files) {

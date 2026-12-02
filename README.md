@@ -33,6 +33,28 @@ npm install @justybase/netezza-driver
 
 Requires Node.js **>= 22.0.0**.
 
+### Entry points
+
+The package root has everything. Subpaths let a consumer import only what it
+needs; every subpath resolves in both ESM and CommonJS, and re-exports the same
+objects as the root (one module instance, no duplicated code):
+
+| Specifier | Exports |
+| --- | --- |
+| `@justybase/netezza-driver` | the complete public API |
+| `@justybase/netezza-driver/pool` | `NzPool`, `NzPoolConfig`, `PoolHealthCheckResult` |
+| `@justybase/netezza-driver/metadata` | `NzMetadata`, catalog interfaces, DDL builders |
+| `@justybase/netezza-driver/types` | `NzDate`, `NzTime`, `NzTimestamp`, value parsers |
+| `@justybase/netezza-driver/errors` | `NzDatabaseError`, `NzTimeoutError`, `NzProtocolError` |
+
+```typescript
+import { NzPool } from '@justybase/netezza-driver/pool';
+import { NzMetadata } from '@justybase/netezza-driver/metadata';
+import { NzDatabaseError } from '@justybase/netezza-driver/errors';
+```
+
+Deep imports into `dist/` are not supported; use these specifiers instead.
+
 ### Upgrading from 3.x to 4.0
 
 4.0.0 is a major release because a few behaviours are now stricter:
