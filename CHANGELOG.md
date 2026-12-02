@@ -65,6 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `protocol/transactionState.ts`, the TLS policy to `sslMode.ts`.
 
 ### Fixed
+- Binary `TIMETZ` values rendered the zone offset with the opposite sign
+  (`'12:34:56+02'` came back as `12:34:56-02`). The wire stores the zone as
+  seconds *west* of UTC, so the displayed sign must be inverted; a stored zero
+  stays `+00` because Netezza normalises `-00` to `+00`. The decoder now
+  matches the server's own text rendering, and a live test compares both
+  protocols.
 - A pool with `min > 0` no longer crashes the process when a warmup connection
   fails and no `error` listener is attached, and it retries the warmup with
   exponential backoff instead of staying below `min` forever.

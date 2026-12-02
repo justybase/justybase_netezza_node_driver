@@ -389,3 +389,48 @@ describeNz('Additional Smoke Tests - Error Handling', () => {
         await expect(cmd.executeReader()).rejects.toThrow();
     });
 });
+
+describeNz('Additional Smoke Tests - TIMETZ', () => {
+    let conn;
+
+    beforeAll(async () => {
+        conn = new NzConnection(config);
+        await conn.connect();
+    });
+
+    afterAll(async () => {
+        if (conn) {
+            await conn.execute('DROP TABLE TT_TIMETZ IF EXISTS');
+            await conn.close();
+        }
+    });
+
+    test('binary TIMETZ zone sign matches the server text rendering', async () => {
+        // The text protocol is the server's own formatting, so it is the
+        // reference: for each value the binary decoder must produce the same
+        // offset sign. The wire stores seconds west of UTC, which is the
+        // opposite of the displayed sign.
+        const cases = ['12:34:56+02', '12:34:56-05', '12:34:56+00', '12:34:56+05:30', '12:34:56-09:30'];
+        const text = await conn.query(`SELECT ${cases.map((c, i) => `'${c}'::TIMETZ AS C${i}`).join(', ')}`);
+
+        await conn.execute('DROP TABLE TT_TIMETZ IF EXISTS');
+        await conn.execute('CREATE TABLE TT_TIMETZ (T TIMETZ)');
+        await conn.execute(
+            'INSERT INTO TT_TIMETZ ' + cases.map((c) => `SELECT '${c}'::TIMETZ`).join(' UNION ALL ')
+        );
+
+        try {
+            const binary = await conn.query('SELECT T FROM TT_TIMETZ ORDER BY T');
+            const textValues = cases.map((_, i) => String(text.rows[0][`C${i}`])).sort();
+            const binaryValues = binary.rows.map((row) => String(row.T)).sort();
+            expect(binaryValues).toEqual(textValues);
+        } finally {
+            await conn.execute('DROP TABLE TT_TIMETZ IF EXISTS');
+        }
+    });
+
+    test('a stored zero zone renders as +00, not -00', async () => {
+        const result = await conn.query("SELECT '12:00:00+00'::TIMETZ AS T");
+        expect(String(result.rows[0].T)).toBe('12:00:00+00');
+    });
+});
