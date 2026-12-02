@@ -16,11 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{ ok, latencyMs, error }` instead of throwing. A failed probe discards that
   connection so the next checkout cannot receive it.
 - `PoolHealthCheckResult` is exported from the package root.
+- `externalTableDirectory` and `externalTableLogDirectory` sandbox the paths
+  the server names for external-table import/export and diagnostics. This flow
+  is server-driven, so without a sandbox a compromised or misconfigured
+  appliance could make the driver read or overwrite any file on the client.
+  A path that escapes the configured directory now fails the command instead
+  of being opened. Leaving both unset keeps the previous behaviour.
 
 ### Tests
 - `tests/NzPoolHelpers.unit.test.js` covers `transaction()` commit/rollback
   paths, a failed rollback and `healthCheck()` success, failure, pool-ended and
   recovery paths.
+- `tests/ExternalTableSandbox.unit.test.js` covers the sandbox: nested paths
+  pass, `..` escapes, sibling-prefix directories, absolute paths outside the
+  root and Windows drive paths are rejected, and an unset sandbox keeps the
+  previous behaviour.
 - `tests/NzPoolTests.smoke.test.js` verifies both helpers against a live
   appliance: commit persists, callback/SQL errors leave no rows behind, the
   session stays reusable, `max: 1` serializes transactions, and a probe

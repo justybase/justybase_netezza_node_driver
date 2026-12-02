@@ -25,7 +25,43 @@ export interface ExternalTableIO {
 }
 
 export class ExternalTableHandler {
-    constructor(private readonly _io: ExternalTableIO) {}
+    /** Sandbox for server-named import/export files; undefined keeps legacy behaviour. */
+    private readonly _exportDirectory: string | undefined;
+    /** Sandbox for diagnostic log files; undefined keeps legacy behaviour. */
+    private readonly _logDirectory: string | undefined;
+
+    constructor(
+        private readonly _io: ExternalTableIO,
+        sandbox: { exportDirectory?: string; logDirectory?: string } = {}
+    ) {
+        this._exportDirectory = sandbox.exportDirectory;
+        this._logDirectory = sandbox.logDirectory;
+    }
+
+    /**
+     * Rejects a path the server asked us to read or write when it escapes the
+     * configured sandbox.
+     *
+     * The external-table flow is driven by the server: it names the file in the
+     * Import/Export Start message, and the driver opens it on the client's disk.
+     * Without a sandbox, a compromised or misconfigured appliance could make the
+     * driver write over an arbitrary path or read an arbitrary local file.
+     * When no sandbox is configured the historical behaviour is kept, so
+     * existing deployments do not break silently.
+     */
+    private _assertWithinSandbox(target: string, optionName: string, sandbox: string | undefined): void {
+        if (!sandbox) return;
+        const root = path.resolve(sandbox);
+        const resolved = path.resolve(target);
+        const relative = path.relative(root, resolved);
+        const escapes = relative === '' ? false : relative.startsWith('..') || path.isAbsolute(relative);
+        if (escapes) {
+            throw new Error(
+                `External table ${optionName} path escapes the configured sandbox: ${resolved} is not inside ${root}. ` +
+                    `Configure ${optionName} to allow it.`
+            );
+        }
+    }
 
     async saveLog(logDir: string, filename: string, logType: number): Promise<void> {
         let extension: string;
@@ -40,6 +76,7 @@ export class ExternalTableHandler {
         }
 
         const fullPath = path.join(logDir, filename + extension);
+        this._assertWithinSandbox(fullPath, 'externalTableLogDirectory', this._logDirectory);
         debug('Saving external table log to:', fullPath);
 
         const writeStream = fs.createWriteStream(fullPath, { encoding: 'utf8' });
@@ -87,6 +124,7 @@ export class ExternalTableHandler {
         );
         const filenameBuf = await this._io.readBytes(len);
         const filename = filenameBuf.toString('utf8');
+        this._assertWithinSandbox(filename, 'externalTableExportDirectory', this._exportDirectory);
         debug('ExternalTable Export Start. File:', filename);
 
         try {
@@ -201,6 +239,7 @@ export class ExternalTableHandler {
             if (b !== 0) filenameBuf.push(b);
         }
         const filename = Buffer.from(filenameBuf).toString('utf8');
+        this._assertWithinSandbox(filename, 'externalTableImportDirectory', this._exportDirectory);
         debug('ExternalTable Import Start. File:', filename);
 
         const hostVersion = PGUtil.readInt32(await this._io.readBytes(4));

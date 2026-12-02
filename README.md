@@ -545,6 +545,25 @@ requires `>=22.0.0`.
 
 See [`.env.example`](.env.example) for a copy-paste template.
 
+### External table paths
+
+The appliance names the import/export file when it drives an external-table
+operation, and the driver opens that path on the client. Point the driver at a
+directory you are willing to expose:
+
+```typescript
+const connection = new NzConnection({
+    // ...
+    externalTableDirectory: 'C:\\nz-extab', // import/export files
+    externalTableLogDirectory: 'C:\\nz-extab\\logs', // .nzlog/.nzbad/.nzstats
+});
+```
+
+A path outside those directories fails the command instead of being opened. If
+the options are unset the previous behaviour is kept, which allows any path the
+server names — set them for any deployment where the appliance is not fully
+trusted.
+
 ```bash
 # Windows (PowerShell)
 $env:NZ_DEV_HOST="127.0.0.1"

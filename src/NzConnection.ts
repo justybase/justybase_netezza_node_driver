@@ -141,6 +141,22 @@ export interface NzConnectionConfig {
      */
     valueCache?: boolean;
     /**
+     * Directory the driver may read external-table import files from and write
+     * export files to. The server names these files in the Import/Export Start
+     * message, so without a sandbox a compromised or misconfigured appliance
+     * can point the driver at any path on the client's disk.
+     *
+     * Unset keeps the historical behaviour (any path the server names).
+     * A path outside this directory is rejected and the command fails.
+     */
+    externalTableDirectory?: string;
+    /**
+     * Directory the driver may write `.nzlog`, `.nzbad` and `.nzstats` files
+     * to when the server sends external-table diagnostics. Unset keeps the
+     * historical behaviour.
+     */
+    externalTableLogDirectory?: string;
+    /**
      * Canonical `sslmode` (`disable`, `prefer`, `require`, `verify-ca`,
      * `verify-full`) retained after parsing, because `securityLevel` alone
      * cannot express whether the certificate hostname must be validated.
@@ -352,7 +368,10 @@ class NzConnection extends EventEmitter {
             diagnostics: this._diag,
             valueCacheEnabled: this.config.valueCache !== false,
         });
-        this._external = new ExternalTableHandler(this._createExternalTableIO());
+        this._external = new ExternalTableHandler(this._createExternalTableIO(), {
+            exportDirectory: this.config.externalTableDirectory,
+            logDirectory: this.config.externalTableLogDirectory,
+        });
         if (this.config.connectionTimeout !== undefined) {
             this.connectionTimeout = validateTimeoutConfig(this.config.connectionTimeout, 'connectionTimeout');
         }
