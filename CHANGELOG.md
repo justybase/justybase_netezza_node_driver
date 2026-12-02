@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `pool.transaction(fn)` runs `fn` inside `BEGIN`/`COMMIT` on a pooled
+  connection, rolls back on failure, and always releases the connection. A
+  successful rollback keeps the connection in the pool; only an unknown
+  session state removes it.
+- `pool.healthCheck()` probes a pooled connection with `SELECT 1` and reports
+  `{ ok, latencyMs, error }` instead of throwing. A failed probe discards that
+  connection so the next checkout cannot receive it.
+- `PoolHealthCheckResult` is exported from the package root.
+
+### Tests
+- `tests/NzPoolHelpers.unit.test.js` covers `transaction()` commit/rollback
+  paths, a failed rollback and `healthCheck()` success, failure, pool-ended and
+  recovery paths.
+- `tests/NzPoolTests.smoke.test.js` verifies both helpers against a live
+  appliance: commit persists, callback/SQL errors leave no rows behind, the
+  session stays reusable, `max: 1` serializes transactions, and a probe
+  survives a killed idle connection.
+
 ## [4.0.1] - 2026-12-02
 
 ### Fixed

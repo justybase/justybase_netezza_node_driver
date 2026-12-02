@@ -23,7 +23,7 @@ export type { QueryResult, QueryResultRow, ExecuteResult } from './NzConnection'
 export { NzCommand } from './NzCommand';
 export { NzDataReader, type ColumnDescription, type ColumnMetadata, type GeneratorItem } from './NzDataReader';
 export { NzPool } from './NzPool';
-export type { NzPoolConfig } from './NzPool';
+export type { NzPoolConfig, PoolHealthCheckResult } from './NzPool';
 export type { TimeValue } from './types/TypeConversions';
 export { NzDate, NzTime, NzTimestamp } from './types/NzDate';
 export { NzDatabaseError, createNzDatabaseError, parseBackendErrorFields } from './errors/NzDatabaseError';

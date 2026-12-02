@@ -334,6 +334,32 @@ async function runQuery() {
 
 ### Transactions and error handling on release
 
+`pool.transaction()` takes a connection, opens a transaction, commits on
+success and rolls back when the callback throws. It releases the connection in
+every outcome, so it cannot leak a checkout:
+
+```typescript
+const orderId = await pool.transaction(async (conn) => {
+    await conn.execute('INSERT INTO orders (id) VALUES ($1)', [1]);
+    await conn.execute('INSERT INTO lines (order_id) VALUES ($1)', [1]);
+    return 1;
+});
+// Committed. On a throw, both inserts are rolled back and the error is rethrown.
+```
+
+A successful rollback leaves the session clean, so a business-level error from
+the callback does not destroy a healthy connection. Only a failure that leaves
+the protocol or transaction state unknown removes it.
+
+`pool.healthCheck()` probes a pooled connection with `SELECT 1`. It never
+throws for a failed probe; it reports the failure and discards that connection,
+so a dead session is not handed to the next checkout:
+
+```typescript
+const { ok, latencyMs, error } = await pool.healthCheck();
+if (!ok) logger.warn('pool probe failed', latencyMs, error?.message);
+```
+
 A checked-out connection that is released while an explicit transaction is
 still open is rolled back before it can be handed to the next caller, so an
 uncommitted transaction (and its uncommitted data) never leaks into another
@@ -369,8 +395,8 @@ cannot be mistaken for a transaction boundary. Netezza neither reports the state
 in `ReadyForQuery` nor errors on a `ROLLBACK` outside a transaction (it returns
 a notice), so a defensive rollback is harmless; the scan is a lexer rather than
 a full SQL parser, and any mistracking errs towards the harmless extra
-`ROLLBACK`. Open transactions through `pool.query()` are not supported at all —
-use `pool.connect()` when you need one.
+`ROLLBACK`. Open transactions through `pool.query()` are not supported at all -
+use `pool.transaction()` or `pool.connect()` when you need one.
 
 `release(err)` keeps its meaning: passing an error destroys the connection. The
 only behaviour change is which failures `pool.query()` / `pool.executeNonQuery()`

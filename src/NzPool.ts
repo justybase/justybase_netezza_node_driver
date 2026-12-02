@@ -55,6 +55,21 @@ interface PendingItem {
 }
 
 /**
+ * Result of {@link NzPool.healthCheck}.
+ *
+ * `ok: false` does not mean the pool is unusable: the probe connection was
+ * discarded, and a later checkout may still succeed.
+ */
+export interface PoolHealthCheckResult {
+    /** True when a pooled connection answered `SELECT 1` successfully. */
+    ok: boolean;
+    /** Wall-clock duration of the probe in milliseconds, including checkout. */
+    latencyMs: number;
+    /** Why the probe failed; absent when `ok` is true. */
+    error?: Error;
+}
+
+/**
  * A connection pool for NzConnection instances.
  *
  * Manages a pool of reusable database connections with configurable limits,
@@ -302,6 +317,138 @@ class NzPool extends EventEmitter {
     private _releaseErrorFor(error: unknown): Error | undefined {
         if (error instanceof NzDatabaseError) return undefined;
         return error instanceof Error ? error : new Error(String(error));
+    }
+
+    /**
+     * Run `fn` inside a transaction on a checked-out connection.
+     *
+     * The connection is taken from the pool, `BEGIN` is issued, and the result
+     * of `fn` is committed. If `fn` throws (or the commit fails), the
+     * transaction is rolled back and the original error is rethrown. The
+     * connection is released back to the pool in every outcome, and a failure
+     * that leaves the session untrustworthy removes it instead of idling it
+     * (see {@link _releaseErrorFor}).
+     *
+     * Do not call `conn.beginTransaction()`/`commit()` inside `fn`: the helper
+     * owns the transaction boundaries.
+     *
+     * @example
+     * ```typescript
+     * const orderId = await pool.transaction(async (conn) => {
+     *   await conn.execute('INSERT INTO orders (id) VALUES ($1)', [1]);
+     *   await conn.execute('INSERT INTO lines (order_id) VALUES ($1)', [1]);
+     *   return 1;
+     * });
+     * ```
+     */
+    async transaction<T>(fn: (conn: NzConnection) => Promise<T>): Promise<T> {
+        if (typeof fn !== 'function') {
+            throw new TypeError('pool.transaction() requires a callback');
+        }
+
+        const { client, release } = await this.connect();
+
+        let started = false;
+        try {
+            await client.beginTransaction();
+            started = true;
+
+            const result = await fn(client);
+            await client.commit();
+            release();
+            return result;
+        } catch (err) {
+            let failure = err;
+            // Only a failed rollback leaves the session in an unknown state.
+            // Once the rollback succeeds the transaction is gone, so a
+            // business-level error from the callback must not destroy a healthy
+            // connection. `release()` still removes a busy or protocol-faulted
+            // client on its own.
+            let sessionTrusted = false;
+
+            if (started) {
+                try {
+                    await client.rollback();
+                    sessionTrusted = true;
+                } catch (rollbackError) {
+                    // The rollback failed, so the session state is unknown. The
+                    // rollback error is the more actionable one: the caller's
+                    // error is preserved as `cause`. (`Error` options bags and
+                    // the `cause` property need ES2022 lib types; this project
+                    // targets ES2020.)
+                    const wrapped = rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
+                    const withCause = wrapped as Error & { cause?: unknown };
+                    if (withCause.cause === undefined) {
+                        Object.defineProperty(withCause, 'cause', {
+                            value: err,
+                            enumerable: false,
+                            writable: true,
+                            configurable: true,
+                        });
+                    }
+                    failure = withCause;
+                }
+            } else {
+                // BEGIN itself failed. A SQL-level failure leaves the session
+                // usable; anything else is not worth reusing.
+                sessionTrusted = this._releaseErrorFor(err) === undefined;
+            }
+
+            release(sessionTrusted ? undefined : this._releaseErrorFor(failure));
+            throw failure;
+        }
+    }
+
+    /**
+     * Checks that a connection can be taken from the pool and still answers a
+     * query, which is what a liveness probe needs after a network change, a
+     * server restart or a long idle period.
+     *
+     * The probe runs `SELECT 1` on a checked-out connection. A failure removes
+     * that connection (it is not returned to the idle queue) and is reported in
+     * the result instead of being thrown, so a caller can log it and keep the
+     * pool. `ok: false` means the probe could not complete; `latencyMs` is
+     * measured around the round-trip.
+     *
+     * @example
+     * ```typescript
+     * const { ok, latencyMs, error } = await pool.healthCheck();
+     * if (!ok) logger.warn('pool unhealthy', latencyMs, error);
+     * ```
+     */
+    async healthCheck(): Promise<PoolHealthCheckResult> {
+        const startedAt = process.hrtime.bigint();
+        try {
+            const { client, release } = await this.connect();
+            try {
+                await client.query('SELECT 1');
+                release();
+                return { ok: true, latencyMs: this._elapsedMs(startedAt) };
+            } catch (err) {
+                // A failed probe means this session cannot be trusted, so it is
+                // destroyed rather than handed to the next checkout.
+                const releaseError =
+                    this._releaseErrorFor(err) ?? (err instanceof Error ? err : new Error(String(err)));
+                release(releaseError);
+                return {
+                    ok: false,
+                    latencyMs: this._elapsedMs(startedAt),
+                    error: err instanceof Error ? err : new Error(String(err)),
+                };
+            }
+        } catch (err) {
+            // Checkout itself failed (timeout, pool ended, server unreachable).
+            return {
+                ok: false,
+                latencyMs: this._elapsedMs(startedAt),
+                error: err instanceof Error ? err : new Error(String(err)),
+            };
+        }
+    }
+
+    private _elapsedMs(startedAt: bigint): number {
+        const elapsed = process.hrtime.bigint() - startedAt;
+        return Number(elapsed) / 1e6;
     }
 
     /**

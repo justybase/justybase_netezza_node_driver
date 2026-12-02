@@ -129,6 +129,160 @@ describeNz('NzPool Tests', () => {
         }
     }, 30000);
 
+    test('pool.transaction commits on success', async () => {
+        const single = new NzPool({ ...config, max: 1 });
+        try {
+            await single.executeNonQuery('CREATE TEMP TABLE POOL_HELPER_TX (X INT)');
+
+            const result = await single.transaction(async (conn) => {
+                await conn.execute('INSERT INTO POOL_HELPER_TX VALUES (1)');
+                await conn.execute('INSERT INTO POOL_HELPER_TX VALUES (2)');
+                return 'committed';
+            });
+
+            expect(result).toBe('committed');
+            expect(await countRows(single, 'POOL_HELPER_TX')).toBe(2);
+            expect(single.idleCount).toBe(1);
+        } finally {
+            await single.end();
+        }
+    }, 30000);
+
+    test('pool.transaction rolls back and rethrows when the callback fails', async () => {
+        const single = new NzPool({ ...config, max: 1 });
+        try {
+            await single.executeNonQuery('CREATE TEMP TABLE POOL_HELPER_RB (X INT)');
+            const boom = new Error('business failure');
+
+            await expect(
+                single.transaction(async (conn) => {
+                    await conn.execute('INSERT INTO POOL_HELPER_RB VALUES (1)');
+                    expect(conn.inTransaction).toBe(true);
+                    throw boom;
+                })
+            ).rejects.toBe(boom);
+
+            // The row must be gone, and the session must be clean and reusable.
+            expect(await countRows(single, 'POOL_HELPER_RB')).toBe(0);
+            expect(single.idleCount).toBe(1);
+
+            const after = await single.query('SELECT 5 AS N');
+            expect(Number(after.rows[0].N ?? after.rows[0].n)).toBe(5);
+        } finally {
+            await single.end();
+        }
+    }, 30000);
+
+    test('pool.transaction rolls back on a real SQL error and keeps the connection usable', async () => {
+        const single = new NzPool({ ...config, max: 1 });
+        try {
+            await single.executeNonQuery('CREATE TEMP TABLE POOL_HELPER_SQLERR (X INT)');
+
+            await expect(
+                single.transaction(async (conn) => {
+                    await conn.execute('INSERT INTO POOL_HELPER_SQLERR VALUES (1)');
+                    // A genuine NzDatabaseError from the server.
+                    await conn.execute('INSERT INTO POOL_HELPER_SQLERR VALUES (1/0)');
+                })
+            ).rejects.toThrow();
+
+            expect(await countRows(single, 'POOL_HELPER_SQLERR')).toBe(0);
+            // max: 1 means the next checkout can only succeed if the failed
+            // transaction was rolled back and the session returned to the pool.
+            const next = await single.query('SELECT 6 AS N');
+            expect(Number(next.rows[0].N ?? next.rows[0].n)).toBe(6);
+        } finally {
+            await single.end();
+        }
+    }, 30000);
+
+    test('pool.transaction serializes under contention with max: 1', async () => {
+        const single = new NzPool({ ...config, max: 1 });
+        const order = [];
+        try {
+            await single.executeNonQuery('CREATE TEMP TABLE POOL_HELPER_SERIAL (X INT)');
+
+            const first = single.transaction(async (conn) => {
+                order.push('a:start');
+                await conn.execute('INSERT INTO POOL_HELPER_SERIAL VALUES (1)');
+                order.push('a:end');
+                return 1;
+            });
+            const second = single.transaction(async (conn) => {
+                order.push('b:start');
+                await conn.execute('INSERT INTO POOL_HELPER_SERIAL VALUES (2)');
+                order.push('b:end');
+                return 2;
+            });
+
+            await expect(Promise.all([first, second])).resolves.toEqual([1, 2]);
+            expect(order).toEqual(['a:start', 'a:end', 'b:start', 'b:end']);
+            expect(await countRows(single, 'POOL_HELPER_SERIAL')).toBe(2);
+        } finally {
+            await single.end();
+        }
+    }, 60000);
+
+    test('healthCheck reports ok with a latency and reuses the connection', async () => {
+        const probe = await pool.healthCheck();
+
+        expect(probe.ok).toBe(true);
+        expect(probe.error).toBeUndefined();
+        expect(Number.isFinite(probe.latencyMs)).toBe(true);
+        expect(probe.latencyMs).toBeGreaterThanOrEqual(0);
+        // The probe connection is returned to the idle queue.
+        expect(pool.idleCount).toBeGreaterThanOrEqual(1);
+    }, 30000);
+
+    test('healthCheck reports ok: false after the pool ends', async () => {
+        const single = new NzPool({ ...config, max: 1 });
+        await single.executeNonQuery('SELECT 1');
+        await single.end();
+
+        const probe = await single.healthCheck();
+        expect(probe.ok).toBe(false);
+        expect(probe.error.message).toContain('Cannot use a pool after calling end');
+    }, 30000);
+
+    test('healthCheck recovers after the idle connection died', async () => {
+        const single = new NzPool({ ...config, max: 1, idleTimeoutMillis: 0 });
+        try {
+            const { client, release } = await single.connect();
+            release();
+            expect(single.idleCount).toBe(1);
+
+            // Simulate the server vanishing while the connection sits idle.
+            client._socket.destroy();
+            await new Promise((resolve) => setTimeout(resolve, 200));
+
+            // The dead client is removed by its close handler, and the probe
+            // opens a fresh connection instead of failing the pool.
+            const probe = await single.healthCheck();
+            expect(probe.ok).toBe(true);
+            expect(single.idleCount).toBe(1);
+        } finally {
+            await single.end();
+        }
+    }, 30000);
+
+    test('healthCheck reports ok: false when the server is unreachable', async () => {
+        const unreachable = new NzPool({
+            ...config,
+            port: 1, // nothing listens here
+            max: 1,
+            connectionTimeoutMillis: 3000,
+            idleTimeoutMillis: 0,
+        });
+
+        const probe = await unreachable.healthCheck();
+
+        expect(probe.ok).toBe(false);
+        expect(probe.error).toBeInstanceOf(Error);
+        expect(unreachable.totalCount).toBe(0);
+
+        await unreachable.end();
+    }, 30000);
+
     test('tracks transaction state for statements issued directly', async () => {
         const { client, release } = await pool.connect();
 

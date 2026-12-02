@@ -9,7 +9,7 @@
  *
  * Run by `npm run typecheck:types` after `npm run build`.
  */
-import { NzConnection, NzPool, type QueryResult, type NzPoolConfig } from '../../dist/cjs/index';
+import { NzConnection, NzPool, type QueryResult, type NzPoolConfig, type PoolHealthCheckResult } from '../../dist/cjs/index';
 import { SecurityLevel } from '../../dist/cjs/securityLevel';
 
 interface Row {
@@ -49,6 +49,30 @@ async function poolRows(): Promise<void> {
     const result = await pool.query<Row>('SELECT 1');
     const id: number = result.rows[0].ID;
     void id;
+
+    // transaction() keeps the callback's return type.
+    const count: number = await pool.transaction(async (conn) => {
+        const inner: QueryResult<Row> = await conn.query<Row>('SELECT 1');
+        const innerId: number = inner.rows[0].ID;
+        void innerId;
+        return 1;
+    });
+    void count;
+
+    // healthCheck() reports a discriminated result, not a throw.
+    const health = await pool.healthCheck();
+    const ok: boolean = health.ok;
+    const latency: number = health.latencyMs;
+    const probeError: Error | undefined = health.error;
+    void ok;
+    void latency;
+    void probeError;
+
+    const typedHealth: PoolHealthCheckResult = health;
+    void typedHealth;
+
+    // @ts-expect-error - the callback receives an NzConnection, not a string
+    await pool.transaction(async (conn: string) => conn);
 }
 
 void connectionRows;
