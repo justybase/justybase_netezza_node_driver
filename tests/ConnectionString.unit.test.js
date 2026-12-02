@@ -63,6 +63,20 @@ describe('parseConnectionString', () => {
         expect(() => parseConnectionString('not-a-uri')).toThrow(/Invalid connection string/);
     });
 
+    test('parses clientMetadata in both spellings', () => {
+        expect(parseConnectionString('nz://u:p@h/db?clientMetadata=false').clientMetadata).toBe(false);
+        expect(parseConnectionString('nz://u:p@h/db?client_metadata=0').clientMetadata).toBe(false);
+        expect(parseConnectionString('nz://u:p@h/db?clientMetadata=true').clientMetadata).toBe(true);
+        expect(parseConnectionString('nz://u:p@h/db').clientMetadata).toBeUndefined();
+    });
+
+    test('keeps explicitly empty client metadata parameters', () => {
+        const cfg = parseConnectionString('nz://u:p@h/db?appName=&osUser=&clientHostName=');
+        expect(cfg.appName).toBe('');
+        expect(cfg.osUser).toBe('');
+        expect(cfg.clientHostName).toBe('');
+    });
+
     test('does not expose credentials in invalid URI errors', () => {
         let error;
         try {

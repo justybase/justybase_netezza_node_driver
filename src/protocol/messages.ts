@@ -9,6 +9,16 @@ export interface ColumnInfo {
     format: number;
 }
 
+/**
+ * Cached textual row description from a prior `RowDescription` message.
+ *
+ * This is a client-side cache used to recover the `ABSTIME` OID mapping; it is
+ * not a server prepared-statement description.
+ */
+export interface CachedRowDescription {
+    description?: ColumnInfo[];
+}
+
 export type ResponseMessage =
     | { type: 'ErrorResponse'; message: string; error: NzDatabaseError }
     | { type: 'RowDescription'; columns: ColumnInfo[] }

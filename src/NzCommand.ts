@@ -1,25 +1,13 @@
 // NzConnection type reference for circular dependency
 import type { NzDataReader } from './NzDataReader';
 import type { QueryResultRow } from './NzConnection';
+import type { CachedRowDescription } from './protocol/messages';
 
 interface NzConnection {
     execute(command: NzCommand, bufferOnly?: boolean): Promise<boolean>;
     executeReader<T = QueryResultRow>(command: NzCommand): Promise<NzDataReader<T>>;
     cancel(): Promise<void>;
     commandTimeout?: number;
-}
-
-/** Cached textual row description from a prior RowDescription message (not a server prepared statement). */
-interface CachedRowDescription {
-    description?: ColumnInfo[];
-}
-
-interface ColumnInfo {
-    name: string;
-    typeOid: number;
-    typeLen: number;
-    typeMod: number;
-    format: number;
 }
 
 /**

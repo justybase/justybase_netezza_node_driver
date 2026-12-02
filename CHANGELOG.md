@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `SslMode`, `normalizeSslMode`, `resolveTlsPolicy` and `SslModeValue` are
+  exported. `resolveTlsPolicy` reports the certificate policy
+  (`rejectUnauthorized`, `verifyHostname`) separately from the handshake
+  security level.
+- `createDiagnostics()` and the `Diagnostics` type are exported, so code that
+  inspects or resets the counters shares one definition with the driver.
+- `allowsPlaintext()` is exported alongside `SecurityLevel`.
+
+### Changed
+- **Breaking:** `NzConnectionConfig.securityLevel` is typed as
+  `SecurityLevelValue` instead of `string`, and an unknown value now throws in
+  the constructor. A connection string with a misspelled `securityLevel` or
+  `sslmode` fails to parse instead of degrading to a plaintext session.
+- `sslmode` now distinguishes `verify-ca` from `verify-full`. Previously both
+  mapped to the same security level, so `verify-full` could never check the
+  hostname. `verify-full` now validates the certificate against the configured
+  host; `require`/`verify-ca` validate the chain only.
+- `OnlyUnsecuredSession` is enforced. If the server insists on TLS, `connect()`
+  fails instead of silently upgrading.
+- `?rejectUnauthorized=` accepts `TRUE`, `yes`, `on` and `1` in any case;
+  unrecognised values are an error instead of being read as `false`.
+  An explicit value is no longer overridden by a later `sslmode=require`.
+- `?connectionTimeout=` must be a positive integer; an invalid value is an
+  error instead of a `NaN` timeout that silently disables the deadline.
+- `NzTimeoutError` covers connect and cancel deadlines as well as command
+  timeouts. The message text for each site is unchanged.
+- The caller's config object is copied instead of mutated.
+- `NzConnection` was split: row decoding moved to `protocol/RowDecoder.ts`,
+  statement splitting and transaction tracking to
+  `protocol/transactionState.ts`, the TLS policy to `sslMode.ts`.
+
+### Fixed
+- `DbosTupleDesc.clear()` now resets the scalar header fields, so a cleared
+  descriptor no longer reports a stale field count.
+- Resetting the diagnostics counters keeps the decoder attached to the live
+  object; previously the counters silently stopped increasing after a reset.
+- An explicit empty `appName`/`osUser`/`clientHostName` is honoured instead of
+  falling back to the detected OS value.
+
 ## [3.5.0] - 2026-11-11
 
 ### Added

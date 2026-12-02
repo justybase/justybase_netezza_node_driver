@@ -4,10 +4,7 @@
  */
 
 import { NzProtocolError, validateProtocolLength } from './protocol/ProtocolLength';
-
-interface CachedRowDescription {
-    description?: Array<{ typeOid: number }>;
-}
+import type { CachedRowDescription } from './protocol/messages';
 
 class DbosTupleDesc {
     version: number | null = null;
@@ -41,6 +38,20 @@ class DbosTupleDesc {
      * Reset all arrays for reuse
      */
     clear(): void {
+        // Scalar header fields are part of the same state: leaving them behind
+        // makes a cleared descriptor still look like it has fields, which is
+        // misleading for any caller that inspects it after reset.
+        this.version = null;
+        this.nullsAllowed = null;
+        this.sizeWord = null;
+        this.sizeWordSize = null;
+        this.numFixedFields = null;
+        this.numVaryingFields = null;
+        this.fixedFieldsSize = 0;
+        this.maxRecordSize = null;
+        this.numFields = 0;
+        this.dateStyle = null;
+        this.euroDates = null;
         this.fieldType = [];
         this.fieldSize = [];
         this.fieldTrueSize = [];

@@ -1,6 +1,6 @@
 import * as crypto from 'node:crypto';
 import * as os from 'node:os';
-import type * as net from 'node:net';
+import * as net from 'node:net';
 import * as tls from 'node:tls';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -9,6 +9,7 @@ import { BackendMessageCode, HandshakeCode, ProtocolVersion } from './protocol/c
 import { createNzDatabaseError } from './errors/NzDatabaseError';
 import { SocketTransport } from './transport/SocketTransport';
 import { normalizeClientType } from './clientTypes';
+import { SecurityLevel, type SecurityLevelValue } from './securityLevel';
 import { validateProtocolLength, validateProtocolLengthAfterOverhead } from './protocol/ProtocolLength';
 import createDebug from 'debug';
 
@@ -40,17 +41,32 @@ const isLegacyErrorTextByte = (byte: number): boolean =>
     byte >= 0x20 ? byte !== 0x7f : byte === 0x09 || byte === 0x0a || byte === 0x0d;
 
 interface HandshakeOptions {
-    securityLevel?: 'PreferredUnsecured' | 'OnlyUnsecuredSession' | 'PreferredSecuredSession' | 'OnlySecuredSession';
+    securityLevel?: SecurityLevelValue;
     sslCerFilePath?: string;
     rejectUnauthorized?: boolean;
-    /** Application name reported to Netezza for Guardium audit / system table visibility */
+    /**
+     * Application name reported to Netezza for Guardium audit / system table visibility.
+     * An explicit empty string is sent as-is; it does not fall back to the script name.
+     */
     appName?: string;
-    /** OS user name reported to Netezza */
+    /** OS user name reported to Netezza. An explicit empty string is sent as-is. */
     osUser?: string;
-    /** Client hostname reported to Netezza */
+    /** Client hostname reported to Netezza. An explicit empty string is sent as-is. */
     clientHostName?: string;
+    /**
+     * Send empty strings for `appName`, `osUser` and `clientHostName` instead of
+     * the detected OS values. The handshake still contains the fields (the server
+     * requires a response for each option), they only carry no identifying data.
+     * Fields set explicitly in the config take precedence over this flag.
+     */
+    clientMetadata?: boolean;
     /** Numeric Netezza client type sent in the handshake (default: Node, 15) */
     clientType?: number;
+    /**
+     * When true, TLS also checks that the certificate matches the configured
+     * host (`verify-full`). Defaults to false, which validates the chain only.
+     */
+    verifyHostname?: boolean;
 }
 
 type Stream = net.Socket | tls.TLSSocket;
@@ -60,6 +76,8 @@ class Handshake {
     private _stream: Stream;
     private _options: HandshakeOptions;
     private _transport: SocketTransport = new SocketTransport();
+    /** Host the certificate must match when the TLS policy enables hostname checks. */
+    private _host: string;
 
     private _hsVersion: number = -1;
     private _protocol1: number = -1;
@@ -74,17 +92,27 @@ class Handshake {
     public backendProcessId: number = 0;
     public backendSecretKey: number = 0;
 
-    constructor(socket: net.Socket, stream: Stream, _host: string, options: HandshakeOptions = {}) {
+    constructor(socket: net.Socket, stream: Stream, host: string, options: HandshakeOptions = {}) {
         this._socket = socket;
         this._stream = stream;
+        this._host = host;
         this._options = options;
         this._transport.attach(stream);
         this._clientType = normalizeClientType(options.clientType);
 
         this._guardiumClientOS = process.platform;
-        this._guardiumClientOSUser = options.osUser || process.env.USERNAME || process.env.USER || 'unknown';
-        this._guardiumAppName = options.appName || path.basename(process.argv[1] || 'node');
-        this._guardiumClientHostName = options.clientHostName || os.hostname();
+        // `??` (not `||`) so an explicit empty string is honoured instead of
+        // silently falling back to the real OS login, hostname or script name.
+        // `clientMetadata: false` supplies '' for the fields the caller did not set.
+        const emptyMetadata = options.clientMetadata === false;
+        const metadata = (value: string | undefined, detected: () => string): string =>
+            value ?? (emptyMetadata ? '' : detected());
+        this._guardiumClientOSUser = metadata(
+            options.osUser,
+            () => process.env.USERNAME || process.env.USER || 'unknown'
+        );
+        this._guardiumAppName = metadata(options.appName, () => path.basename(process.argv[1] || 'node'));
+        this._guardiumClientHostName = metadata(options.clientHostName, () => os.hostname());
     }
 
     private _setStream(stream: Stream): void {
@@ -208,9 +236,9 @@ class Handshake {
 
         let securityLevelInt = 0; // PreferredUnsecured
         const level = this._options.securityLevel;
-        if (level === 'OnlyUnsecuredSession') securityLevelInt = 1;
-        else if (level === 'PreferredSecuredSession') securityLevelInt = 2;
-        else if (level === 'OnlySecuredSession') securityLevelInt = 3;
+        if (level === SecurityLevel.OnlyUnsecuredSession) securityLevelInt = 1;
+        else if (level === SecurityLevel.PreferredSecuredSession) securityLevelInt = 2;
+        else if (level === SecurityLevel.OnlySecuredSession) securityLevelInt = 3;
 
         PGUtil.writeInt32(this._stream, len);
         PGUtil.writeInt16(this._stream, HandshakeCode.HSV2_SSL_NEGOTIATE);
@@ -218,13 +246,19 @@ class Handshake {
 
         const beresp = await this.readByte();
         if (beresp === 'N'.charCodeAt(0)) {
-            if (this._options.securityLevel === 'OnlySecuredSession') {
+            if (level === SecurityLevel.OnlySecuredSession) {
                 throw new Error('Server refused secure session, but OnlySecuredSession was requested.');
             }
             return true;
         }
 
         if (beresp === 'S'.charCodeAt(0)) {
+            // The server insists on TLS. Honouring the upgrade would contradict
+            // the policy the caller asked for, and the session would be secure
+            // while the caller believes it is plaintext (or vice versa).
+            if (level === SecurityLevel.OnlyUnsecuredSession) {
+                throw new Error('The server requires a TLS session, but OnlyUnsecuredSession was requested.');
+            }
             debug('Upgrading to SSL...');
 
             const connectBuf = Buffer.alloc(6);
@@ -245,6 +279,24 @@ class Handshake {
                 // Secure by default: verify server certificate unless user explicitly opts out
                 rejectUnauthorized: this._options.rejectUnauthorized !== false,
             };
+
+            // SNI and hostname verification both need the name the client asked
+            // for; without it Node falls back to the socket's address, so a
+            // certificate issued for a DNS name would never match an IP-literal
+            // connection and `verify-full` would be a lie. An IP literal is not
+            // a valid SNI name, so it is only used for identity checking.
+            if (this._host) {
+                if (net.isIP(this._host) === 0) sslOptions.servername = this._host;
+                const expectedHost = this._host;
+                if (this._options.verifyHostname === true) {
+                    sslOptions.checkServerIdentity = (_hostname, cert) => tls.checkServerIdentity(expectedHost, cert);
+                } else if (sslOptions.rejectUnauthorized) {
+                    // `verify-ca`/plain `require`: validate the chain only. Node
+                    // would otherwise also compare the certificate to the
+                    // connected address.
+                    sslOptions.checkServerIdentity = () => undefined;
+                }
+            }
 
             if (this._options.sslCerFilePath) {
                 try {

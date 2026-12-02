@@ -37,6 +37,56 @@ const DECIMAL_SIGNIFICANT_DIGITS = 28;
 const NUMERIC_LIKE = /^[+-]?(\d+)(\.\d+)?$/;
 const DATETIME_LIKE = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$/;
 
+/**
+ * IBM PC code page 437, characters 0x80-0xFF, in byte order.
+ *
+ * Used only to recognise one known C# reference quirk: on this Windows host the
+ * reference driver decodes NVARCHAR as CP437 instead of UTF-8, so `Zażółć`
+ * comes back as `Za┼╝├│┼é─ç`. Mapping that text back to bytes reproduces the
+ * original UTF-8 sequence exactly, which makes the divergence provable rather
+ * than something to be waved through.
+ */
+const CP437_HIGH =
+    'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀' +
+    'αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0';
+
+/** Decode CP437-mangled text back to the bytes the server sent, or null when it is not CP437. */
+function cp437ToBytes(text) {
+    const bytes = [];
+    for (const char of text) {
+        const code = char.codePointAt(0);
+        if (code < 0x80) {
+            bytes.push(code);
+            continue;
+        }
+        const index = CP437_HIGH.indexOf(char);
+        if (index < 0) return null;
+        bytes.push(0x80 + index);
+    }
+    return Buffer.from(bytes);
+}
+
+/** True when the string contains at least one character outside 7-bit ASCII. */
+function hasNonAscii(text) {
+    for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) > 0x7f) return true;
+    }
+    return false;
+}
+
+/**
+ * True when `mangled` is exactly `expected`'s UTF-8 bytes decoded as CP437.
+ *
+ * Restricted on purpose: both sides must contain a non-ASCII character, so an
+ * ASCII-only mismatch can never pass through this rule.
+ */
+function isCp437MangledUtf8(mangled, expected) {
+    if (typeof mangled !== 'string' || typeof expected !== 'string') return false;
+    if (!hasNonAscii(mangled) || !hasNonAscii(expected)) return false;
+    const bytes = cp437ToBytes(mangled);
+    return bytes !== null && bytes.equals(Buffer.from(expected, 'utf8'));
+}
+
 let buildAttempted = false;
 let buildSucceeded = false;
 
@@ -220,6 +270,12 @@ function checkCell(left, right, refType) {
     if ((left === null && right === '') || (left === '' && right === null)) {
         return 'empty-string vs null (C# reference quirk)';
     }
+    // The C# reference on this host decodes NVARCHAR as CP437, so a non-ASCII
+    // value differs only in encoding. Verified byte-exactly: mapping the C#
+    // text back through CP437 reproduces the Node UTF-8 bytes.
+    if (isCp437MangledUtf8(right, left)) {
+        return 'C# reference decoded UTF-8 as CP437';
+    }
     if (bothNumericStrings(left, right)) {
         // .NET decimal holds 28 significant digits; longer NUMERIC values are
         // rounded server-side-identical but print-shorter on the C# side.
@@ -324,6 +380,7 @@ module.exports = {
     normalizeReference,
     toComparableRows,
     roundToSignificantDigits,
+    checkCell,
     assertReferenceEqual,
     readNodeResult,
 };

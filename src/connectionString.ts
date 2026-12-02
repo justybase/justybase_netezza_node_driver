@@ -1,4 +1,45 @@
 import type { NzConnectionConfig } from './NzConnection';
+import { normalizeSecurityLevel } from './securityLevel';
+import { normalizeSslMode, resolveTlsPolicy, sslModeToSecurityLevel, type SslModeValue } from './sslMode';
+
+export { sslModeToSecurityLevel } from './sslMode';
+
+/**
+ * Parse a strict boolean from a connection-string value.
+ *
+ * `?rejectUnauthorized=TRUE` used to read as `false` (only the lowercase
+ * spelling matched), which silently disabled certificate verification on a
+ * security option. Accept the spellings people actually type, reject the rest
+ * instead of guessing.
+ */
+function parseBoolean(value: string, name: string): boolean {
+    switch (value.trim().toLowerCase()) {
+        case 'true':
+        case '1':
+        case 'yes':
+        case 'on':
+            return true;
+        case 'false':
+        case '0':
+        case 'no':
+        case 'off':
+            return false;
+        default:
+            throw new RangeError(`Invalid ${name} "${value}". Expected true or false.`);
+    }
+}
+
+/**
+ * Parse a positive integer (seconds, ports). An invalid value is an error: a
+ * silently `NaN` timeout disables the deadline entirely.
+ */
+function parsePositiveInt(value: string, name: string): number {
+    const parsed = Number(value.trim());
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new RangeError(`Invalid ${name} "${value}". Expected a positive integer.`);
+    }
+    return parsed;
+}
 
 /**
  * Parse a Netezza connection URI into NzConnectionConfig.
@@ -31,7 +72,7 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
 
     const config: NzConnectionConfig = {
         host: url.hostname,
-        port: url.port ? parseInt(url.port, 10) : undefined,
+        port: url.port ? parsePositiveInt(url.port, 'port') : undefined,
         database,
         user: decodeURIComponent(url.username || ''),
         password: decodeURIComponent(url.password || ''),
@@ -41,11 +82,17 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
         throw new Error('Connection string must include a user');
     }
 
+    // Collected separately so `sslMode`/`securityLevel` can be validated even
+    // when the other one appears later in the query string.
+    let sslMode: SslModeValue | undefined;
+    let rejectUnauthorized: boolean | undefined;
+
     for (const [key, value] of url.searchParams.entries()) {
         switch (key.toLowerCase()) {
             case 'securitylevel':
             case 'security_level':
-                config.securityLevel = value;
+                // Validated here so a typo fails loudly instead of degrading to plaintext.
+                config.securityLevel = normalizeSecurityLevel(value, 'securityLevel');
                 break;
             case 'sslcerfilepath':
             case 'ssl_cert':
@@ -54,19 +101,15 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
                 break;
             case 'rejectunauthorized':
             case 'reject_unauthorized':
-                config.rejectUnauthorized = value === 'true' || value === '1';
+                rejectUnauthorized = parseBoolean(value, 'rejectUnauthorized');
                 break;
             case 'sslmode':
-                if (value === 'disable') {
-                    config.securityLevel = 'OnlyUnsecuredSession';
-                } else if (value === 'require' || value === 'verify-ca' || value === 'verify-full') {
-                    config.securityLevel = 'OnlySecuredSession';
-                    if (value === 'require') config.rejectUnauthorized = false;
-                }
+                sslMode = normalizeSslMode(value);
+                config.securityLevel = sslModeToSecurityLevel(sslMode);
                 break;
             case 'connectiontimeout':
             case 'connection_timeout':
-                config.connectionTimeout = parseInt(value, 10);
+                config.connectionTimeout = parsePositiveInt(value, 'connectionTimeout');
                 break;
             case 'appname':
             case 'application_name':
@@ -80,9 +123,31 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
             case 'client_hostname':
                 config.clientHostName = value;
                 break;
+            case 'clientmetadata':
+            case 'client_metadata':
+                config.clientMetadata = parseBoolean(value, 'clientMetadata');
+                break;
             default:
                 break;
         }
+    }
+
+    // The two spellings are independent: `sslmode` picks the level and the
+    // certificate policy, an explicit `rejectUnauthorized` only adjusts the
+    // policy for modes that allow it. Resolve here so `sslmode=require`
+    // carries `rejectUnauthorized: false` (libpq semantics) rather than
+    // depending on the order the query keys appeared in.
+    if (sslMode !== undefined) {
+        config.sslMode = sslMode;
+        // Throws for `verify-ca`/`verify-full` + rejectUnauthorized=false.
+        const policy = resolveTlsPolicy({
+            sslMode,
+            securityLevel: config.securityLevel,
+            rejectUnauthorized,
+        });
+        config.rejectUnauthorized = policy.rejectUnauthorized;
+    } else if (rejectUnauthorized !== undefined) {
+        config.rejectUnauthorized = rejectUnauthorized;
     }
 
     return config;

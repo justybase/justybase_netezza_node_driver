@@ -5,6 +5,10 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/node/v/@justybase/netezza-driver)](https://nodejs.org)
 
+<p align="center">
+  <a href="https://www.npmjs.com/package/@justybase/netezza-driver"><img src="images/netezza-driver-badge-node.png" alt="JustyBase Netezza Node.js and TypeScript driver" width="480"></a>
+</p>
+
 A native, high-performance **TypeScript reimplementation** of the [JustyBase.NetezzaDriver](https://github.com/justybase/JustyBase.NetezzaDriver).
 
 It allows for direct connection to IBM Netezza / PureData System for Analytics databases **without the need for ODBC drivers** or external dependencies.
@@ -186,6 +190,67 @@ try {
 }
 ```
 
+Three error classes are exported, so callers can react to the category without
+matching message text:
+
+| Class | `code` | Meaning |
+| --- | --- | --- |
+| `NzDatabaseError` | SQLSTATE when sent | The server rejected the SQL or the login |
+| `NzProtocolError` | — | The byte stream is out of sync; the connection requires a reconnect |
+| `NzTimeoutError` | `NZ_TIMEOUT` | A command, connect or cancel exceeded its deadline |
+
+```typescript
+import { isNzTimeoutError, NzProtocolError } from '@justybase/netezza-driver';
+
+try {
+    await connection.query(sql);
+} catch (err) {
+    if (isNzTimeoutError(err)) {
+        // the connection is still usable; the command was cancelled
+    } else if (err instanceof NzProtocolError) {
+        // discard the connection, a pool will open a new one on the next checkout
+    }
+}
+```
+
+### Security level
+
+`securityLevel` selects the TLS policy sent in the handshake. It is validated,
+so a misspelling fails immediately instead of silently leaving the session
+unencrypted:
+
+```typescript
+import { SecurityLevel } from '@justybase/netezza-driver';
+
+const connection = new NzConnection({
+    // ...
+    securityLevel: SecurityLevel.OnlySecuredSession,
+});
+```
+
+The accepted values are `PreferredUnsecured` (default), `OnlyUnsecuredSession`,
+`PreferredSecuredSession` and `OnlySecuredSession`, matched case-insensitively.
+`OnlyUnsecuredSession` is enforced: if the server refuses a plaintext session the
+connect fails instead of silently upgrading to TLS.
+
+With a connection string, `?sslmode=` accepts the libpq spellings, and the
+certificate policy follows libpq:
+
+| `sslmode` | TLS | Certificate chain | Hostname |
+| --- | --- | --- | --- |
+| `disable` | never | — | — |
+| `allow` / `prefer` | preferred | verified | not checked |
+| `require` | required | not checked | not checked |
+| `verify-ca` | required | verified | not checked |
+| `verify-full` | required | verified | verified |
+
+An unknown `sslmode` is an error rather than a silent fallback, and
+`verify-ca`/`verify-full` combined with `rejectUnauthorized=false` is rejected:
+those modes promise chain validation, so disabling it is a contradiction rather
+than a preference. `rejectUnauthorized` accepts `true`/`false` in any case
+(`yes`/`no`, `on`/`off`, `1`/`0`); anything else is an error instead of being
+read as `false`.
+
 ## Connection Pool (NzPool)
 
 ```typescript
@@ -305,6 +370,11 @@ reconstructed. Pass a full signature for an overloaded procedure.
 
 ## Guardium Audit Metadata
 
+The handshake reports an application name, OS user and client hostname. They are
+detected from the process by default (script name, `USERNAME`/`USER`,
+`os.hostname()`), and are only sent when the server negotiates handshake version
+4 or 6; version 2/3/5 does not carry these fields at all.
+
 ```typescript
 const connection = new NzConnection({
     // ... basic connection info
@@ -313,6 +383,32 @@ const connection = new NzConnection({
     clientHostName: 'worker-node-1',
 });
 ```
+
+An explicit empty string is honoured and sent as-is, without falling back to the
+detected value:
+
+```typescript
+const connection = new NzConnection({
+    // ...
+    osUser: '', // sent as an empty field, not as the real OS login
+});
+```
+
+Set `clientMetadata: false` (or `?clientMetadata=false` in a connection string)
+to blank all three fields at once. Fields set explicitly in the config still win:
+
+```typescript
+const connection = new NzConnection({
+    // ...
+    clientMetadata: false, // appName/osUser/clientHostName all become ''
+    appName: 'MyDataService', // ... except this one
+});
+```
+
+Note that the server derives `_V_SESSION.CLIENT_HOST` from reverse DNS, not from
+`clientHostName`, so that column is populated regardless. Some servers also read
+the OS login from a SQL literal such as `'OS Username: <value>'` for certain
+client types; the driver never sends such a statement.
 
 ## Design & lineage
 

@@ -5,21 +5,23 @@ import type { Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { Handshake } from './Handshake';
 import { PGUtil } from './utils/PGUtil';
-import { decodeLatin1, decodeUtf8 } from './utils/textDecode';
-import { ValueCache } from './utils/ValueCache';
 import { NzCommand } from './NzCommand';
 import { NzDataReader, type GeneratorItem, type ColumnDescription, type ReaderRowSource } from './NzDataReader';
-import { DbosTupleDesc } from './DbosTupleDesc';
-import { BackendMessageCode, NzType } from './protocol/constants';
+import { BackendMessageCode } from './protocol/constants';
 import { buildSimpleQueryPacket } from './protocol/QueryExecutor';
+import { RowDecoder } from './protocol/RowDecoder';
+import { parseTransactionState, restoreTransactionStateOnError } from './protocol/transactionState';
 import type { ColumnInfo, ResponseMessage } from './protocol/messages';
-import * as TypeConversions from './types/TypeConversions';
 import { createNzDatabaseError } from './errors/NzDatabaseError';
 import { substituteParameters } from './protocol/sqlParameters';
 import { parseConnectionString } from './connectionString';
 import { ExternalTableHandler, type ExternalTableIO } from './external/ExternalTableHandler';
 import { NzMetadata } from './metadata/NzMetadata';
 import { normalizeClientType } from './clientTypes';
+import { normalizeSecurityLevel, type SecurityLevelValue } from './securityLevel';
+import { resolveTlsPolicy, normalizeSslMode, sslModeToSecurityLevel, type SslModeValue } from './sslMode';
+import { createDiagnostics, type Diagnostics } from './diagnostics';
+import { NzTimeoutError, isNzTimeoutError } from './errors/NzTimeoutError';
 import {
     NzProtocolError,
     validateProtocolLength,
@@ -28,124 +30,6 @@ import {
 import createDebug from 'debug';
 
 const debug = createDebug('nz:connection');
-
-/**
- * A statement that opens an explicit transaction. Anchored at the start of a
- * statement so that `BEGIN_PROC`, `CASE ... END` and similar text cannot match.
- */
-const TRANSACTION_START_KEYWORD = /^(?:begin|start\s+transaction)\b/i;
-
-/** A statement that ends an explicit transaction (`END`/`ABORT` are COMMIT/ROLLBACK synonyms). */
-const TRANSACTION_END_KEYWORD = /^(?:commit|rollback|end|abort)\b/i;
-
-/**
- * Splits `sql` into statements, blanking out every region whose content is not
- * SQL syntax: string literals, quoted identifiers, dollar-quoted bodies and
- * comments.
- *
- * A plain `split(';')` is not usable here: a `;` inside a literal or a routine
- * body would start a fragment that begins with text such as `COMMIT')`, which
- * would then be read as a real transaction boundary. Quoting rules mirror
- * `substituteParameters` so both halves of the driver agree on what a literal
- * or a body is.
- */
-function splitStatements(sql: string): string[] {
-    const statements: string[] = [];
-    let current = '';
-    // Plain SQL is copied in runs (`sql.slice(runStart, i)`) rather than one
-    // character at a time; blanked regions become a single space.
-    let runStart = 0;
-    let i = 0;
-
-    while (i < sql.length) {
-        const ch = sql[i];
-
-        if (ch === "'" || ch === '"') {
-            current += `${sql.slice(runStart, i)} `;
-            const quote = ch;
-            i++;
-            while (i < sql.length) {
-                if (ch === "'" && sql[i] === '\\' && i + 1 < sql.length) {
-                    i += 2;
-                    continue;
-                }
-                if (sql[i] !== quote) {
-                    i++;
-                    continue;
-                }
-                if (sql[i + 1] === quote) {
-                    i += 2; // doubled quote ('' or "")
-                    continue;
-                }
-                i++;
-                break;
-            }
-            runStart = i;
-            continue;
-        }
-
-        // Netezza procedural body without dollar quoting:
-        // `AS BEGIN_PROC ... END_PROC`. Its inner `;` and `END;` belong to the
-        // body, so they must not be read as statement or transaction
-        // boundaries. Only a whole word starts a body, and the region is
-        // blanked up to `END_PROC` (or to the end of the text when it is
-        // missing, in which case the statement is malformed anyway).
-        if (
-            (ch === 'b' || ch === 'B') &&
-            !/[A-Za-z0-9_$]/.test(i > 0 ? sql[i - 1] : ' ') &&
-            /^begin_proc\b/i.test(sql.slice(i))
-        ) {
-            current += `${sql.slice(runStart, i)} `;
-            const body = sql.slice(i);
-            const endProc = /\bend_proc\b/i.exec(body);
-            i += endProc ? endProc.index + endProc[0].length : body.length;
-            runStart = i;
-            continue;
-        }
-
-        // Dollar-quoted body (`$$...$$` / `$tag$...$tag$`). A numeric suffix is
-        // a parameter, not a tag, so it is left untouched.
-        if (ch === '$') {
-            const tag = sql.slice(i).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/)?.[0];
-            if (tag !== undefined) {
-                current += `${sql.slice(runStart, i)} `;
-                const end = sql.indexOf(tag, i + tag.length);
-                i = end === -1 ? sql.length : end + tag.length;
-                runStart = i;
-                continue;
-            }
-        }
-
-        if (ch === '-' && sql[i + 1] === '-') {
-            current += `${sql.slice(runStart, i)} `;
-            const lineEnd = sql.indexOf('\n', i);
-            i = lineEnd === -1 ? sql.length : lineEnd;
-            runStart = i;
-            continue;
-        }
-
-        if (ch === '/' && sql[i + 1] === '*') {
-            current += `${sql.slice(runStart, i)} `;
-            const commentEnd = sql.indexOf('*/', i + 2);
-            i = commentEnd === -1 ? sql.length : commentEnd + 2;
-            runStart = i;
-            continue;
-        }
-
-        if (ch === ';') {
-            statements.push(current + sql.slice(runStart, i));
-            current = '';
-            i++;
-            runStart = i;
-            continue;
-        }
-
-        i++;
-    }
-
-    statements.push(current + sql.slice(runStart, i));
-    return statements;
-}
 
 /**
  * Parse rows affected from Netezza CommandComplete message.
@@ -187,7 +71,7 @@ export interface NzConnectionConfig {
     database: string;
     user: string;
     password: string;
-    securityLevel?: string;
+    securityLevel?: SecurityLevelValue;
     sslCerFilePath?: string;
     /**
      * When true (default), the TLS layer verifies the server certificate against
@@ -204,6 +88,14 @@ export interface NzConnectionConfig {
     osUser?: string;
     /** Client hostname reported to Netezza */
     clientHostName?: string;
+    /**
+     * Set to `false` to send empty strings for `appName`, `osUser` and
+     * `clientHostName` instead of the detected OS values (login name, hostname,
+     * script name). The handshake fields are still sent, because the server
+     * expects a response for each option, but they carry no identifying data.
+     * Fields set explicitly in the config still take precedence.
+     */
+    clientMetadata?: boolean;
     /** Numeric Netezza client type sent in the handshake (default: Node, 15) */
     clientType?: number;
     /**
@@ -212,6 +104,15 @@ export interface NzConnectionConfig {
      * the same object/primitive can safely be returned for repeated wire bytes.
      */
     valueCache?: boolean;
+    /**
+     * Canonical `sslmode` (`disable`, `prefer`, `require`, `verify-ca`,
+     * `verify-full`) retained after parsing, because `securityLevel` alone
+     * cannot express whether the certificate hostname must be validated.
+     *
+     * Set by `parseConnectionString`; a caller using the object API can leave it
+     * unset and configure `securityLevel` / `rejectUnauthorized` directly.
+     */
+    sslMode?: SslModeValue;
 }
 
 /** A single row returned by a buffered `query()`. Values are `unknown` until narrowed. */
@@ -240,106 +141,9 @@ export interface ExecuteResult {
 
 type Stream = net.Socket | tls.TLSSocket;
 
-type TextValueParser = (value: string) => unknown;
-type TextBufferParser = (data: Buffer, offset: number, len: number) => unknown;
-type BinaryFieldParser = (buffer: Buffer, fieldStart: number) => unknown;
-
-/** DBOS field types whose decoded values are immutable and worth deduplicating. */
-const CACHEABLE_DBOS_TYPES = new Set<number>([
-    NzType.NzTypeDate,
-    NzType.NzTypeNumeric,
-    NzType.NzTypeTime,
-    NzType.NzTypeTimestamp,
-    NzType.NzTypeInterval,
-    NzType.NzTypeTimeTz,
-    NzType.NzTypeChar,
-    NzType.NzTypeVarChar,
-    NzType.NzTypeVarFixedChar,
-    NzType.NzTypeNChar,
-    NzType.NzTypeNVarChar,
-    NzType.NzTypeJson,
-    NzType.NzTypeJsonb,
-    NzType.NzTypeJsonpath,
-]);
-
-/** DBOS field types with a 2-byte length prefix before the value bytes. */
-const VARYING_DBOS_TYPES = new Set<number>([
-    NzType.NzTypeVarChar,
-    NzType.NzTypeVarFixedChar,
-    NzType.NzTypeNChar,
-    NzType.NzTypeNVarChar,
-    NzType.NzTypeJson,
-    NzType.NzTypeJsonb,
-    NzType.NzTypeJsonpath,
-    NzType.NzTypeGeometry,
-    NzType.NzTypeVarBinary,
-]);
-
-/** Text-protocol OIDs that decode to mutable Buffers rather than values. */
-const NON_CACHEABLE_TEXT_OIDS = new Set<number>([16, 17, 20, 21, 23, 26, 28, 700, 701, 2500, 2568, 2569]);
-
-/**
- * Storage width of a fixed-size DBOS field.
- *
- * `fieldSize` is the *definition* size: for NUMERIC it packs precision/scale,
- * not a byte count, so the key width must come from `fieldTrueSize`. Mirrors
- * the Rust `DbosTupleDesc::fixed_width` mapping.
- */
-function dbosFixedWidth(tupdesc: DbosTupleDesc, index: number): number {
-    switch (tupdesc.fieldType[index]) {
-        case NzType.NzTypeDouble:
-        case NzType.NzTypeTime:
-        case NzType.NzTypeTimestamp:
-        case NzType.NzTypeInt8:
-            return 8;
-        case NzType.NzTypeInt:
-        case NzType.NzTypeFloat:
-        case NzType.NzTypeDate:
-            return 4;
-        case NzType.NzTypeInt2:
-            return 2;
-        case NzType.NzTypeBool:
-        case NzType.NzTypeInt1:
-            return 1;
-        case NzType.NzTypeInterval:
-        case NzType.NzTypeTimeTz:
-            return 12;
-        case NzType.NzTypeChar:
-            return tupdesc.fieldSize[index];
-        default:
-            return tupdesc.fieldTrueSize[index];
-    }
-}
-
-function isCacheableTextOid(typeOid: number): boolean {
-    return !NON_CACHEABLE_TEXT_OIDS.has(typeOid);
-}
-
 const READ_BUFFER_INITIAL_SIZE = 65536;
 /** A read buffer above this size is released after each response. */
 const READ_BUFFER_SHRINK_THRESHOLD = 256 * 1024;
-
-const FIELD_FIXED = 0;
-const FIELD_VARYING = 1;
-const FIELD_AFTER_FIXED = 2;
-
-/**
- * Per-result layout of a RowStandard row, validated once when the descriptor
- * arrives, so the per-row loop only checks what depends on the row itself.
- */
-interface DbosRowPlan {
-    parsers: BinaryFieldParser[];
-    kind: Uint8Array;
-    /** Fixed: byte offset in the row; varying: index into the varying-field starts. */
-    offset: Int32Array;
-    nullsAllowed: boolean;
-    nullByte: Int32Array;
-    nullMask: Uint8Array;
-    numVaryingFields: number;
-    fixedFieldsSize: number;
-    /** Highest end offset of any fixed field: rows at least this long need no per-field bounds checks. */
-    fixedAreaEnd: number;
-}
 
 /**
  * Netezza database connection.
@@ -363,64 +167,24 @@ class NzConnection extends EventEmitter {
     private _closing: boolean = false;
     /** True while an explicit transaction opened with BEGIN is still open. */
     private _inTransaction: boolean = false;
-    private _rowDescription: ColumnInfo[] | null = null;
-    private _textColumnParsers: TextValueParser[] | null = null;
-    private _textBufferParsers: (TextBufferParser | null)[] | null = null;
-    private _binaryFieldParsers: BinaryFieldParser[] | null = null;
-    private _dbosRowPlan: DbosRowPlan | null = null;
-    /** One value cache per result column; rebuilt with every row description. */
-    private _valueCaches: (ValueCache<unknown> | null)[] = [];
-    private _valueCachesEnabled: boolean = true;
-    private _tupdesc: DbosTupleDesc = new DbosTupleDesc();
     private _batchRowCache: unknown[][] | null = null;
     private _batchRowCacheIndex: number = 0;
     /** Set by `NzDataReader.close()`: skip the remaining rows of the response by length, without decoding. */
     private _discardRows: boolean = false;
-    private _varOffsetsScratch: number[] = [];
+    /** True when TLS must also match the certificate to the configured host. */
+    private _verifyHostname: boolean = false;
 
     // Diagnostics counters
-    private _diag: Record<string, number> = NzConnection._emptyDiag();
+    private _diag: Diagnostics = createDiagnostics();
     /** Read-only view of internal protocol/performance counters */
     get diagnostics(): Readonly<Record<string, number>> {
         return this._diag;
     }
     private _resetDiag(): void {
-        this._diag = NzConnection._emptyDiag();
-        this._valueCaches = [];
-    }
-    // One fixed shape, so hot-path counter updates keep a stable hidden class.
-    private static _emptyDiag(): Record<string, number> {
-        return {
-            readBytesCalls: 0,
-            readBytesBytes: 0,
-            readBytesSlowCalls: 0,
-            readBytesSlowBytes: 0,
-            ensureBufferCompactions: 0,
-            ensureBufferRegrows: 0,
-            resReadDbosTupleCalls: 0,
-            parseDbosRowCalls: 0,
-            parseDbosRowVarOffsetsAlloc: 0,
-            generatorYields: 0,
-            generatorYieldsDataRow: 0,
-            generatorYieldsRowDesc: 0,
-            generatorYieldsCmdComplete: 0,
-            tryReadDbosBatchCalls: 0,
-            tryReadDbosBatchRows: 0,
-            tryReadDbosBatchPeeks: 0,
-            batchCacheHits: 0,
-            getValueCalls: 0,
-            textParseDataRowCalls: 0,
-            textParseSlowPath: 0,
-            textParseFastPath: 0,
-            textDataRowViewHits: 0,
-            textDataRowViewFallbacks: 0,
-            discardedRows: 0,
-            valueCacheHits: 0,
-            valueCacheMisses: 0,
-            valueCacheInsertions: 0,
-            valueCacheRejected: 0,
-            valueCacheDisabledColumns: 0,
-        };
+        // Mutate in place: the row decoder holds this object to update hot-path
+        // counters, so replacing it would silently detach every later increment.
+        Object.assign(this._diag, createDiagnostics());
+        this._decoder.resetValueCaches();
     }
 
     // Single dynamic internal buffer for reading from the stream.
@@ -484,6 +248,7 @@ class NzConnection extends EventEmitter {
     private _activeExecution: Promise<unknown> | null = null;
     private _exportStream: WriteStream | null = null;
     private readonly _external: ExternalTableHandler;
+    private readonly _decoder: RowDecoder;
     private _metadata: NzMetadata | null = null;
 
     /** Catalog and DDL helpers bound to this connection. */
@@ -505,14 +270,39 @@ class NzConnection extends EventEmitter {
 
     constructor(config: NzConnectionConfig | string) {
         super();
-        this.config = typeof config === 'string' ? parseConnectionString(config) : config;
+        // Copy the caller's object: the constructor normalises fields in place,
+        // and mutating an object the caller still owns is surprising.
+        this.config = typeof config === 'string' ? parseConnectionString(config) : { ...config };
         normalizeClientType(this.config.clientType);
-        this._valueCachesEnabled = this.config.valueCache !== false;
+        // `sslmode` is the higher-level spelling: when the caller used it, derive
+        // the handshake level from it unless they also gave an explicit level.
+        if (this.config.sslMode !== undefined) {
+            this.config.sslMode = normalizeSslMode(this.config.sslMode);
+            if (this.config.securityLevel === undefined) {
+                this.config.securityLevel = sslModeToSecurityLevel(this.config.sslMode);
+            }
+        }
+        // Validate eagerly: a typo must not degrade a secured session to plaintext.
+        this.config.securityLevel = normalizeSecurityLevel(this.config.securityLevel);
+        // Resolve the certificate policy once, here, so every connect() uses the
+        // same answer and a contradictory combination fails before any socket is
+        // opened. The resolver throws for `verify-*` + rejectUnauthorized=false.
+        const tlsPolicy = resolveTlsPolicy({
+            sslMode: this.config.sslMode,
+            securityLevel: this.config.securityLevel,
+            rejectUnauthorized: this.config.rejectUnauthorized,
+        });
+        this.config.rejectUnauthorized = tlsPolicy.rejectUnauthorized;
+        this._verifyHostname = tlsPolicy.verifyHostname;
         this._initBuffer();
+        this._decoder = new RowDecoder({
+            diagnostics: this._diag,
+            valueCacheEnabled: this.config.valueCache !== false,
+        });
+        this._external = new ExternalTableHandler(this._createExternalTableIO());
         if (this.config.connectionTimeout !== undefined) {
             this.connectionTimeout = this.config.connectionTimeout;
         }
-        this._external = new ExternalTableHandler(this._createExternalTableIO());
     }
 
     private _createExternalTableIO(): ExternalTableIO {
@@ -575,7 +365,7 @@ class NzConnection extends EventEmitter {
                     if (this._socket) {
                         this._socket.destroy();
                     }
-                    reject(new Error(`Connection timeout after ${this.connectionTimeout} seconds`));
+                    reject(new NzTimeoutError(`Connection timeout after ${this.connectionTimeout} seconds`));
                 }, this.connectionTimeout * 1000);
             }
 
@@ -593,18 +383,10 @@ class NzConnection extends EventEmitter {
                 debug('Socket connected');
                 socket.setNoDelay(true);
                 this._stream = socket;
-                const handshake = new Handshake(
-                    socket,
-                    this._stream,
-                    this.config.host,
-                    this.config as NzConnectionConfig & {
-                        securityLevel?:
-                            | 'PreferredUnsecured'
-                            | 'OnlyUnsecuredSession'
-                            | 'PreferredSecuredSession'
-                            | 'OnlySecuredSession';
-                    }
-                );
+                const handshake = new Handshake(socket, this._stream, this.config.host, {
+                    ...this.config,
+                    verifyHostname: this._verifyHostname,
+                });
                 try {
                     this._stream = await handshake.startup(
                         this.config.database,
@@ -657,7 +439,7 @@ class NzConnection extends EventEmitter {
             const timer = setTimeout(() => {
                 debug('Cancel socket timeout after', timeoutSeconds, 'seconds');
                 socket.destroy();
-                reject(new Error(`Cancel connection timeout after ${timeoutSeconds} seconds`));
+                reject(new NzTimeoutError(`Cancel connection timeout after ${timeoutSeconds} seconds`));
             }, timeoutSeconds * 1000);
 
             const cleanup = () => {
@@ -673,7 +455,7 @@ class NzConnection extends EventEmitter {
             socket.setTimeout(timeoutSeconds * 1000, () => {
                 cleanup();
                 socket.destroy();
-                reject(new Error(`Cancel connection timeout after ${timeoutSeconds} seconds`));
+                reject(new NzTimeoutError(`Cancel connection timeout after ${timeoutSeconds} seconds`));
             });
             socket.connect(this.config.port || 5480, this.config.host, () => {
                 cleanup();
@@ -1421,7 +1203,7 @@ class NzConnection extends EventEmitter {
                 debug('Command timeout triggered');
                 // Reject immediately so the caller always sees the timeout,
                 // regardless of how cancel() or the socket close race settles.
-                reject(new Error('Command execution timeout'));
+                reject(new NzTimeoutError());
                 this.cancel(execGen).catch((e: unknown) => {
                     debug('Cancel failed during timeout:', (e as Error).message);
                 });
@@ -1431,8 +1213,7 @@ class NzConnection extends EventEmitter {
         try {
             return await Promise.race([execPromise, timeoutPromise]);
         } catch (err: unknown) {
-            const errorMessage = (err as Error).message;
-            if (errorMessage.includes('Command execution timeout')) {
+            if (isNzTimeoutError(err)) {
                 execPromise.catch(() => {});
             }
             throw err;
@@ -1524,7 +1305,7 @@ class NzConnection extends EventEmitter {
                 debug('Command timeout triggered');
                 // Reject immediately so the caller always sees the timeout,
                 // regardless of how cancel() or the socket close race settles.
-                reject(new Error('Command execution timeout'));
+                reject(new NzTimeoutError());
                 this.cancel(execGen).catch((e: unknown) => {
                     debug('Cancel failed during timeout:', (e as Error).message);
                 });
@@ -1534,8 +1315,7 @@ class NzConnection extends EventEmitter {
         try {
             return await Promise.race([execPromise, timeoutPromise]);
         } catch (err: unknown) {
-            const errorMessage = (err as Error).message;
-            if (errorMessage.includes('Command execution timeout')) {
+            if (isNzTimeoutError(err)) {
                 // If the execution actually completed before the cancel landed,
                 // it resolved with a reader that nobody received. Close it so
                 // releaseCallback fires and _executing is not stuck as true,
@@ -1657,57 +1437,23 @@ class NzConnection extends EventEmitter {
     }
 
     /**
-     * Parses `sql` for an explicit-transaction boundary.
-     *
-     * Only a transaction-control keyword at the start of a statement counts,
-     * so `CASE ... END` (or `END` inside a procedure body) cannot be mistaken
-     * for a transaction boundary. When a text holds several statements the
-     * last one wins, so multi-statement `BEGIN ... COMMIT` batches settle on
-     * the state they actually leave the session in.
-     */
-    private _parseTransactionState(sql: string): { state: boolean | null; hadStart: boolean } {
-        let state: boolean | null = null;
-        let hadStart = false;
-        for (const statement of splitStatements(sql)) {
-            const text = statement.trim();
-            if (!text) continue;
-            if (TRANSACTION_START_KEYWORD.test(text)) {
-                state = true;
-                hadStart = true;
-            } else if (TRANSACTION_END_KEYWORD.test(text)) state = false;
-        }
-        return { state, hadStart };
-    }
-
-    /**
      * Updates {@link inTransaction} from the statement text about to be sent.
      * Returns the pending end-state (`true`/`false`) or `null` when the text
      * holds no transaction boundary.
      */
     private _trackTransactionState(sql: string): boolean | null {
-        const { state } = this._parseTransactionState(sql);
+        const { state } = parseTransactionState(sql);
         if (state !== null) this._inTransaction = state;
         return state;
     }
 
     /**
      * Repairs {@link inTransaction} after a failed execution whose packet was
-     * already sent. A failed `COMMIT`/`ROLLBACK`/`END`/`ABORT` must not clear
-     * an open transaction, otherwise `NzPool` would skip its rollback-on-release
-     * and hand the still-open transaction to the next checkout. The repair errs
-     * towards the harmless extra `ROLLBACK`: a failed batch that opened a
-     * transaction (`BEGIN ... COMMIT` that never committed) is left marked open.
+     * already sent. See {@link restoreTransactionStateOnError} for the rationale.
      */
     private _restoreTransactionStateOnError(query: string, prev: boolean): void {
-        const { state, hadStart } = this._parseTransactionState(query);
-        if (state === false) {
-            this._inTransaction = prev || hadStart;
-        } else if (state === null) {
-            this._inTransaction = prev;
-        }
-        // state === true: keep `true` (a failed BEGIN costs one extra ROLLBACK).
+        this._inTransaction = restoreTransactionStateOnError(query, prev);
     }
-
     private _preExecution(command: NzCommand): string {
         const query =
             command.parameters && command.parameters.length > 0
@@ -1724,15 +1470,10 @@ class NzConnection extends EventEmitter {
         // Protocol faults are recorded here rather than in a `yield*` wrapper:
         // delegation adds a promise hop to every yielded row.
         try {
-            this._rowDescription = null;
-            this._textColumnParsers = null;
-            this._textBufferParsers = null;
-            this._binaryFieldParsers = null;
-            this._dbosRowPlan = null;
+            this._decoder.reset();
             this._batchRowCache = null;
             this._batchRowCacheIndex = 0;
             this._discardRows = false;
-            this._tupdesc.clear();
 
             let completed = false;
 
@@ -1818,12 +1559,26 @@ class NzConnection extends EventEmitter {
                         this._diag.discardedRows += 1 + this._discardBufferedDbosRows();
                         continue;
                     }
-                    const row = await this._resReadDbosTuple(command);
+                    // In-place decode: read the DBOS row straight from the internal
+                    // buffer without copying it into a temporary frame.
+                    this._diag.resReadDbosTupleCalls++;
+                    await this._ensureBufferData(8);
+                    const dbosRowLength = this._intBuf.readInt32BE(this._intBufStart + 4);
+                    validateProtocolLength(dbosRowLength, 'rowStandardPayload', { allowZero: false });
+                    const dbosTotal = 8 + dbosRowLength;
+                    await this._ensureBufferData(dbosTotal);
+                    const row = this._decoder.decodeDbosRow(
+                        this._intBuf,
+                        this._intBufStart + 8,
+                        this._intBufStart + dbosTotal
+                    );
+                    this._intBufStart += dbosTotal;
                     // Try batch-read more rows from internal buffer while data is hot
                     if (!this._batchRowCache) {
-                        const cachedRows = this._tryReadDbosBatch();
-                        if (cachedRows.length > 0) {
-                            this._batchRowCache = cachedRows;
+                        const batch = this._decoder.readDbosBatch(this._intBuf, this._intBufStart, this._intBufEnd);
+                        this._intBufStart = batch.next;
+                        if (batch.rows.length > 0) {
+                            this._batchRowCache = batch.rows;
                             this._batchRowCacheIndex = 0;
                         }
                     }
@@ -1882,10 +1637,11 @@ class NzConnection extends EventEmitter {
                 if (type === BackendMessageCode.RowDescription) {
                     const len = validateProtocolLength(await this._readInt32(), 'rowDescriptionPayload');
                     const data = await this._readBytes(len);
-                    this._parseRowDescription(data, command);
+                    const columns = this._decoder.parseRowDescription(data);
+                    if (command) command._cachedRowDescription = { description: columns };
                     this._diag.generatorYields++;
                     this._diag.generatorYieldsRowDesc++;
-                    yield { type: 'RowDescription', columns: this._rowDescription as unknown as ColumnInfo[] };
+                    yield { type: 'RowDescription', columns };
                     continue;
                 }
 
@@ -1898,11 +1654,17 @@ class NzConnection extends EventEmitter {
                     }
                     this._diag.textParseDataRowCalls++;
                     const data = await this._readBytesView(len);
-                    const row = this._parseDataRow(data);
+                    const row = this._decoder.decodeTextRow(data);
                     if (!this._batchRowCache) {
-                        const cachedRows = this._tryReadDataRowBatch();
-                        if (cachedRows.length > 0) {
-                            this._batchRowCache = cachedRows;
+                        const batch = this._decoder.readTextBatch(
+                            this._intBuf,
+                            this._intBufStart,
+                            this._intBufEnd,
+                            BackendMessageCode.DataRow
+                        );
+                        this._intBufStart = batch.next;
+                        if (batch.rows.length > 0) {
+                            this._batchRowCache = batch.rows;
                             this._batchRowCacheIndex = 0;
                         }
                     }
@@ -1915,10 +1677,8 @@ class NzConnection extends EventEmitter {
                 if (type === BackendMessageCode.RowDescriptionStandard) {
                     const len = validateProtocolLength(await this._readInt32(), 'rowDescriptionStandardPayload');
                     const data = await this._readBytes(len);
-                    this._tupdesc.parse(data, command._cachedRowDescription);
-                    this._binaryFieldParsers = this._buildBinaryFieldParsers();
-                    this._dbosRowPlan = this._buildDbosRowPlan(this._binaryFieldParsers);
-                    yield { type: 'RowDescriptionStandard', desc: this._tupdesc };
+                    this._decoder.parseTupleDescriptor(data, command?._cachedRowDescription);
+                    yield { type: 'RowDescriptionStandard', desc: this._decoder.tupleDescription };
                     continue;
                 }
 
@@ -1939,681 +1699,6 @@ class NzConnection extends EventEmitter {
         } catch (err) {
             if (err instanceof NzProtocolError) this._markProtocolFault();
             throw err;
-        }
-    }
-
-    private _newValueCache(): ValueCache<unknown> | null {
-        return this._valueCachesEnabled ? new ValueCache<unknown>(this._diag) : null;
-    }
-
-    private _parseRowDescription(data: Buffer, command: NzCommand): void {
-        if (debug.enabled) {
-            debug('parseRowDescription data length:', data.length, 'hex:', data.toString('hex', 0, 50));
-        }
-        let offset = 0;
-        if (data.length < 2) {
-            throw new NzProtocolError(
-                'Invalid RowDescription payload: column count is truncated; reconnect is required.'
-            );
-        }
-        const count = data.readUInt16BE(offset);
-        offset += 2;
-        debug('Column count:', count);
-        this._rowDescription = [];
-        this._valueCaches = new Array(count).fill(null);
-
-        for (let i = 0; i < count; i++) {
-            const nameStart = offset;
-            while (offset < data.length && data[offset] !== 0) offset++;
-            if (offset >= data.length) {
-                throw new NzProtocolError(
-                    `Invalid RowDescription payload: column ${i} name is not terminated; reconnect is required.`
-                );
-            }
-            const name = data.toString('utf8', nameStart, offset);
-            offset++;
-
-            if (offset + 11 > data.length) {
-                throw new NzProtocolError(
-                    `Invalid RowDescription payload: column ${i} metadata is truncated; reconnect is required.`
-                );
-            }
-
-            const typeOid = data.readInt32BE(offset);
-            offset += 4;
-            const typeLen = data.readInt16BE(offset);
-            offset += 2;
-            const typeMod = data.readInt32BE(offset);
-            offset += 4;
-            const format = data[offset];
-            offset += 1;
-
-            this._rowDescription.push({ name, typeOid, typeLen, typeMod, format });
-            if (isCacheableTextOid(typeOid)) {
-                this._valueCaches[i] = this._newValueCache();
-            }
-            debug('Column', i, ':', name, 'typeOid:', typeOid, 'typeLen:', typeLen);
-        }
-
-        this._textColumnParsers = this._rowDescription.map((column) =>
-            TypeConversions.createTextValueParser(column.typeOid, column.typeMod)
-        );
-
-        this._textBufferParsers = this._rowDescription.map((column) =>
-            TypeConversions.createTextBufferParser(column.typeOid, column.typeMod)
-        );
-
-        if (command) command._cachedRowDescription = { description: this._rowDescription };
-    }
-
-    private _parseDataRow(data: Buffer): unknown[] {
-        if (!this._rowDescription) {
-            throw new NzProtocolError('Invalid DataRow sequence: row description is missing; reconnect is required.');
-        }
-        const numberOfCol = this._rowDescription.length;
-        const bitmapLen = Math.ceil(numberOfCol / 8);
-        if (data.length < bitmapLen) {
-            throw new NzProtocolError('Invalid DataRow payload: null bitmap is truncated; reconnect is required.');
-        }
-        let dataIdx = bitmapLen;
-        const row = new Array(numberOfCol);
-
-        for (let columnNumber = 0; columnNumber < numberOfCol; columnNumber++) {
-            const byteToTest = data[Math.floor(columnNumber / 8)];
-            const positionInByte = 7 - (columnNumber % 8);
-            const hasValue = (byteToTest & (1 << positionInByte)) !== 0;
-
-            if (!hasValue) {
-                row[columnNumber] = null;
-                continue;
-            }
-
-            if (dataIdx + 4 > data.length) {
-                throw new NzProtocolError(
-                    `Invalid DataRow payload: column ${columnNumber} length is truncated; reconnect is required.`
-                );
-            }
-            const vlen = data.readInt32BE(dataIdx);
-            dataIdx += 4;
-            const actualLen = vlen - 4;
-
-            if (vlen < 4 || actualLen > data.length - dataIdx) {
-                throw new NzProtocolError(
-                    `Invalid DataRow payload: column ${columnNumber} value length is invalid; reconnect is required.`
-                );
-            }
-
-            if (actualLen === 0) {
-                row[columnNumber] = '';
-                continue;
-            }
-
-            const cache = this._valueCaches[columnNumber];
-            if (cache !== undefined && cache !== null) {
-                const cached = cache.get(data, dataIdx, dataIdx + actualLen);
-                if (cached !== undefined) {
-                    row[columnNumber] = cached;
-                    dataIdx += actualLen;
-                    continue;
-                }
-            }
-
-            // Fast path: parse directly from Buffer for known types
-            const bufParser = this._textBufferParsers?.[columnNumber];
-            let parsed: unknown;
-            if (bufParser) {
-                this._diag.textParseFastPath++;
-                parsed = bufParser(data, dataIdx, actualLen);
-            } else {
-                this._diag.textParseSlowPath++;
-                const colDesc = (this._rowDescription as ColumnInfo[])[columnNumber];
-                const value = decodeUtf8(data, dataIdx, dataIdx + actualLen);
-                const parser = this._textColumnParsers?.[columnNumber];
-                parsed = parser
-                    ? parser(value)
-                    : TypeConversions.parseTextValue(value, colDesc?.typeOid, colDesc?.typeMod ?? -1);
-            }
-            if (cache !== undefined && cache !== null) {
-                cache.set(data, dataIdx, dataIdx + actualLen, parsed);
-            }
-            row[columnNumber] = parsed;
-            dataIdx += actualLen;
-        }
-        return row;
-    }
-
-    private async _resReadDbosTuple(_command: NzCommand): Promise<unknown[]> {
-        this._diag.resReadDbosTupleCalls++;
-        // In-place parsing: read from _intBuf directly without copying
-        await this._ensureBufferData(8);
-        const rowLength = this._intBuf.readInt32BE(this._intBufStart + 4);
-        validateProtocolLength(rowLength, 'rowStandardPayload', { allowZero: false });
-        const totalMsg = 8 + rowLength;
-        await this._ensureBufferData(totalMsg);
-        const row = this._parseDbosRowInPlace(this._intBuf, this._intBufStart + 8, this._intBufStart + totalMsg);
-        this._intBufStart += totalMsg;
-        return row;
-    }
-
-    /**
-     * Returns a row plan when the descriptor has the regular shape the fast row
-     * loop relies on, or `null` to keep every row on the fully checked path
-     * (which then reports the exact protocol error).
-     */
-    private _buildDbosRowPlan(parsers: BinaryFieldParser[]): DbosRowPlan | null {
-        const desc = this._tupdesc;
-        const numFields = desc.numFields;
-        const numVaryingFields = desc.numVaryingFields ?? 0;
-        const fixedFieldsSize = desc.fixedFieldsSize;
-        if (!Number.isInteger(numFields) || numFields < 0 || parsers.length !== numFields) return null;
-        if (numVaryingFields < 0 || !Number.isInteger(fixedFieldsSize) || fixedFieldsSize < 0) return null;
-
-        const kind = new Uint8Array(numFields);
-        const offset = new Int32Array(numFields);
-        const nullByte = new Int32Array(numFields);
-        const nullMask = new Uint8Array(numFields);
-        let fixedAreaEnd = 0;
-        for (let i = 0; i < numFields; i++) {
-            const fixedSize = desc.fieldFixedSize[i];
-            const fieldOffset = desc.fieldOffset[i];
-            if (fixedSize !== 0) {
-                if (
-                    !Number.isInteger(fixedSize) ||
-                    fixedSize < 0 ||
-                    !Number.isInteger(fieldOffset) ||
-                    fieldOffset < 0
-                ) {
-                    return null;
-                }
-                kind[i] = FIELD_FIXED;
-                offset[i] = fieldOffset;
-                fixedAreaEnd = Math.max(fixedAreaEnd, fieldOffset + fixedSize);
-            } else if (numVaryingFields > 0) {
-                if (!Number.isInteger(fieldOffset) || fieldOffset < 0 || fieldOffset >= numVaryingFields) return null;
-                kind[i] = FIELD_VARYING;
-                offset[i] = fieldOffset;
-            } else {
-                kind[i] = FIELD_AFTER_FIXED;
-                fixedAreaEnd = Math.max(fixedAreaEnd, fixedFieldsSize);
-            }
-            if (desc.nullsAllowed) {
-                const byte = desc.fieldNullByteOffset[i];
-                if (!Number.isInteger(byte) || byte < 0) return null;
-                nullByte[i] = byte;
-                nullMask[i] = desc.fieldNullBitMask[i];
-                fixedAreaEnd = Math.max(fixedAreaEnd, byte + 1);
-            }
-        }
-        if (numVaryingFields > 0) fixedAreaEnd = Math.max(fixedAreaEnd, fixedFieldsSize);
-        return {
-            parsers,
-            kind,
-            offset,
-            nullsAllowed: !!desc.nullsAllowed,
-            nullByte,
-            nullMask,
-            numVaryingFields,
-            fixedFieldsSize,
-            fixedAreaEnd,
-        };
-    }
-
-    private _parseDbosRowInPlace(buffer: Buffer, baseOffset: number, endOffset: number = buffer.length): unknown[] {
-        const plan = this._dbosRowPlan;
-        if (
-            plan === null ||
-            baseOffset < 0 ||
-            endOffset > buffer.length ||
-            baseOffset + plan.fixedAreaEnd > endOffset
-        ) {
-            return this._parseDbosRowChecked(buffer, baseOffset, endOffset);
-        }
-        this._diag.parseDbosRowCalls++;
-
-        // Varying fields are laid out back to back after the fixed area; their
-        // starts are found and validated once per row.
-        const numVaryingFields = plan.numVaryingFields;
-        let varFieldStarts: number[] = this._varOffsetsScratch;
-        if (numVaryingFields > 0) {
-            if (varFieldStarts.length < numVaryingFields) {
-                varFieldStarts = this._varOffsetsScratch = new Array(numVaryingFields);
-            }
-            let voff = baseOffset + plan.fixedFieldsSize;
-            for (let j = 0; j < numVaryingFields; j++) {
-                if (voff + 2 > endOffset) return this._parseDbosRowChecked(buffer, baseOffset, endOffset);
-                varFieldStarts[j] = voff;
-                const vlen = buffer.readUInt16LE(voff);
-                voff += vlen + (vlen & 1);
-                if (vlen < 2 || voff > endOffset) return this._parseDbosRowChecked(buffer, baseOffset, endOffset);
-            }
-        }
-
-        const { parsers, kind, offset, nullByte, nullMask } = plan;
-        const numFields = parsers.length;
-        const row = new Array(numFields);
-        const nullsAllowed = plan.nullsAllowed;
-        for (let i = 0; i < numFields; i++) {
-            if (nullsAllowed && (buffer[baseOffset + nullByte[i]] & nullMask[i]) !== 0) {
-                row[i] = null;
-                continue;
-            }
-            const k = kind[i];
-            const fieldStart =
-                k === FIELD_FIXED
-                    ? baseOffset + offset[i]
-                    : k === FIELD_VARYING
-                      ? varFieldStarts[offset[i]]
-                      : baseOffset + plan.fixedFieldsSize;
-            row[i] = parsers[i](buffer, fieldStart);
-        }
-        return row;
-    }
-
-    /** Row decoder that validates every field; used for irregular descriptors and to report malformed rows. */
-    private _parseDbosRowChecked(buffer: Buffer, baseOffset: number, endOffset: number = buffer.length): unknown[] {
-        const numFields = this._tupdesc.numFields;
-        const parsers = this._binaryFieldParsers;
-        const row = new Array(numFields);
-        this._diag.parseDbosRowCalls++;
-
-        if (
-            !Number.isInteger(baseOffset) ||
-            !Number.isInteger(endOffset) ||
-            baseOffset < 0 ||
-            endOffset < baseOffset ||
-            endOffset > buffer.length
-        ) {
-            throw new NzProtocolError(
-                'Invalid RowStandard payload: row bounds are outside the frame; reconnect is required.'
-            );
-        }
-
-        if (!Number.isInteger(numFields) || numFields < 0) {
-            throw new NzProtocolError(
-                'Invalid RowStandard payload: descriptor field count is invalid; reconnect is required.'
-            );
-        }
-
-        // Pre-compute variable field offsets once per row (O(n) instead of O(n²))
-        const numVaryingFields = this._tupdesc.numVaryingFields ?? 0;
-        const fixedFieldsSize = this._tupdesc.fixedFieldsSize;
-        let varFieldStarts: number[] | null = null;
-        if (numVaryingFields > 0) {
-            if (!Number.isInteger(fixedFieldsSize) || fixedFieldsSize < 0) {
-                throw new NzProtocolError(
-                    'Invalid RowStandard payload: fixed-field area offset is invalid; reconnect is required.'
-                );
-            }
-            if (this._varOffsetsScratch.length < numVaryingFields) {
-                this._varOffsetsScratch = new Array(numVaryingFields);
-            }
-            varFieldStarts = this._varOffsetsScratch;
-            this._diag.parseDbosRowVarOffsetsAlloc++;
-            let voff = baseOffset + fixedFieldsSize;
-            for (let j = 0; j < numVaryingFields; j++) {
-                if (voff < baseOffset || voff + 2 > endOffset) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: varying field ${j} length prefix is truncated; reconnect is required.`
-                    );
-                }
-                varFieldStarts[j] = voff;
-                const vlen = buffer.readUInt16LE(voff);
-                if (vlen < 2 || voff + vlen > endOffset) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: varying field ${j} length is invalid; reconnect is required.`
-                    );
-                }
-                voff += vlen;
-                if (vlen % 2 !== 0) voff += 1;
-                if (voff > endOffset) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: varying field ${j} padding is truncated; reconnect is required.`
-                    );
-                }
-            }
-        }
-
-        for (let i = 0; i < numFields; i++) {
-            if (this._columnIsNullInPlace(buffer, baseOffset, i, endOffset)) {
-                row[i] = null;
-                continue;
-            }
-
-            let fieldStart: number;
-            const fixedSize = this._tupdesc.fieldFixedSize[i];
-            if (fixedSize !== 0) {
-                if (!Number.isInteger(fixedSize) || fixedSize < 0) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: fixed field ${i} size is invalid; reconnect is required.`
-                    );
-                }
-                const fieldOffset = this._tupdesc.fieldOffset[i];
-                if (!Number.isInteger(fieldOffset) || fieldOffset < 0) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: fixed field ${i} offset is invalid; reconnect is required.`
-                    );
-                }
-                fieldStart = baseOffset + fieldOffset;
-                if (fieldStart < baseOffset || fieldStart + fixedSize > endOffset) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: fixed field ${i} extends beyond the row; reconnect is required.`
-                    );
-                }
-            } else if (varFieldStarts) {
-                const varIndex = this._tupdesc.fieldOffset[i];
-                if (!Number.isInteger(varIndex) || varIndex < 0 || varIndex >= numVaryingFields) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: varying field ${i} index is invalid; reconnect is required.`
-                    );
-                }
-                fieldStart = varFieldStarts[varIndex];
-                const encodedLength = buffer.readUInt16LE(fieldStart);
-                if (encodedLength < 2 || fieldStart + encodedLength > endOffset) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: varying field ${i} extends beyond the row; reconnect is required.`
-                    );
-                }
-            } else {
-                if (!Number.isInteger(fixedFieldsSize) || fixedFieldsSize < 0) {
-                    throw new NzProtocolError(
-                        'Invalid RowStandard payload: fixed-field area offset is invalid; reconnect is required.'
-                    );
-                }
-                fieldStart = baseOffset + fixedFieldsSize;
-                if (fieldStart < baseOffset || fieldStart > endOffset) {
-                    throw new NzProtocolError(
-                        `Invalid RowStandard payload: field ${i} starts outside the row; reconnect is required.`
-                    );
-                }
-            }
-
-            const parser = parsers?.[i];
-            if (parser) {
-                row[i] = parser(buffer, fieldStart);
-            } else {
-                const fldType = this._tupdesc.fieldType[i];
-                const fldLen = this._tupdesc.fieldSize[i];
-                row[i] = this._parseFieldByTypeInPlace(buffer, fieldStart, fldType, fldLen, i);
-            }
-        }
-
-        return row;
-    }
-
-    private _columnIsNullInPlace(
-        buffer: Buffer,
-        baseOffset: number,
-        fieldLf: number,
-        endOffset: number = buffer.length
-    ): boolean {
-        if (!this._tupdesc.nullsAllowed) return false;
-        const byteOffset = baseOffset + this._tupdesc.fieldNullByteOffset[fieldLf];
-        const bitMask = this._tupdesc.fieldNullBitMask[fieldLf];
-        if (byteOffset < baseOffset || byteOffset >= endOffset) {
-            throw new NzProtocolError(
-                `Invalid RowStandard payload: null bitmap for field ${fieldLf} is truncated; reconnect is required.`
-            );
-        }
-        return (buffer[byteOffset] & bitMask) !== 0;
-    }
-
-    /**
-     * Try to read additional DBOS rows from the internal buffer.
-     * Called after the first row is read, to batch-process remaining rows
-     * without per-row async overhead. The shared RowStandard header is not a
-     * total frame length, so the DBOS row length controls the boundary.
-     */
-    private _tryReadDbosBatch(): unknown[][] {
-        const rows: unknown[][] = [];
-        this._diag.tryReadDbosBatchCalls++;
-
-        while (true) {
-            const available = this._intBufEnd - this._intBufStart;
-            if (available < 1) break;
-            this._diag.tryReadDbosBatchPeeks++;
-
-            // Next byte should be 'Y' (RowStandard)
-            if (this._intBuf[this._intBufStart] !== 89) break;
-
-            // A RowStandard frame is: type + shared header + DBOS header + row.
-            // The shared header is not a total length; the row length is the
-            // second int32 in the DBOS header.
-            if (available < 13) break;
-            const payloadStart = this._intBufStart + 5;
-            const rowLen = this._intBuf.readInt32BE(payloadStart + 4);
-            const payloadEnd = payloadStart + 8 + rowLen;
-            if (rowLen <= 0 || payloadEnd > this._intBufEnd) break;
-
-            // In-place parse without subarray. A malformed row is left for the
-            // regular path, so its error surfaces from the read() that reaches it.
-            const dataStart = payloadStart + 8;
-            try {
-                rows.push(this._parseDbosRowInPlace(this._intBuf, dataStart, payloadEnd));
-            } catch {
-                break;
-            }
-
-            this._intBufStart = payloadEnd;
-        }
-
-        this._diag.tryReadDbosBatchRows += rows.length;
-        return rows;
-    }
-
-    /**
-     * Text-protocol counterpart of `_tryReadDbosBatch`: parses every complete
-     * DataRow frame (`'D'` + shared header + length + payload) already in the
-     * buffer, so catalog-style results avoid four awaited reads per row.
-     */
-    private _tryReadDataRowBatch(): unknown[][] {
-        const rows: unknown[][] = [];
-        while (
-            this._intBufEnd - this._intBufStart >= 9 &&
-            this._intBuf[this._intBufStart] === BackendMessageCode.DataRow
-        ) {
-            const len = this._intBuf.readInt32BE(this._intBufStart + 5);
-            const payloadStart = this._intBufStart + 9;
-            const payloadEnd = payloadStart + len;
-            if (len < 0 || payloadEnd > this._intBufEnd) break;
-            let row: unknown[];
-            try {
-                row = this._parseDataRow(this._intBuf.subarray(payloadStart, payloadEnd));
-            } catch {
-                // Leave the frame for the regular path, so the error surfaces
-                // from the read() that reaches this row, not from an earlier one.
-                break;
-            }
-            this._diag.textParseDataRowCalls++;
-            this._diag.textDataRowViewHits++;
-            rows.push(row);
-            this._intBufStart = payloadEnd;
-        }
-        return rows;
-    }
-
-    private _buildBinaryFieldParsers(): BinaryFieldParser[] {
-        const numFields = this._tupdesc.numFields;
-        const parsers = new Array<BinaryFieldParser>(numFields);
-        this._valueCaches = new Array(numFields).fill(null);
-
-        for (let i = 0; i < numFields; i++) {
-            const fldType = this._tupdesc.fieldType[i];
-            const fldLen = this._tupdesc.fieldSize[i];
-
-            switch (fldType) {
-                case NzType.NzTypeChar:
-                    parsers[i] = (buf: Buffer, off: number) => decodeLatin1(buf, off, off + fldLen).trimEnd();
-                    break;
-                case NzType.NzTypeNChar:
-                case NzType.NzTypeNVarChar:
-                    parsers[i] = (buf: Buffer, off: number) => {
-                        const cursize = buf.readUInt16LE(off) - 2;
-                        return decodeUtf8(buf, off + 2, off + 2 + cursize);
-                    };
-                    break;
-                case NzType.NzTypeVarChar:
-                case NzType.NzTypeVarFixedChar:
-                    parsers[i] = (buf: Buffer, off: number) => {
-                        const cursize = buf.readUInt16LE(off) - 2;
-                        return decodeLatin1(buf, off + 2, off + 2 + cursize);
-                    };
-                    break;
-                case NzType.NzTypeVarBinary: {
-                    parsers[i] = (buf: Buffer, off: number) => {
-                        const cursize = buf.readUInt16LE(off) - 2;
-                        return Buffer.from(buf.subarray(off + 2, off + 2 + cursize));
-                    };
-                    break;
-                }
-                case NzType.NzTypeBinary:
-                    parsers[i] = (buf: Buffer, off: number) => Buffer.from(buf.subarray(off, off + fldLen));
-                    break;
-                case NzType.NzTypeInt8:
-                    parsers[i] = (buf: Buffer, off: number) => buf.readBigInt64LE(off);
-                    break;
-                case NzType.NzTypeInt:
-                    parsers[i] = (buf: Buffer, off: number) => buf.readInt32LE(off);
-                    break;
-                case NzType.NzTypeInt2:
-                    parsers[i] = (buf: Buffer, off: number) => buf.readInt16LE(off);
-                    break;
-                case NzType.NzTypeInt1:
-                    parsers[i] = (buf: Buffer, off: number) => buf.readInt8(off);
-                    break;
-                case NzType.NzTypeDouble:
-                    parsers[i] = (buf: Buffer, off: number) => buf.readDoubleLE(off);
-                    break;
-                case NzType.NzTypeFloat:
-                    parsers[i] = (buf: Buffer, off: number) => buf.readFloatLE(off);
-                    break;
-                case NzType.NzTypeDate:
-                    parsers[i] = (buf: Buffer, off: number) => TypeConversions.toDateTimeFrom4Bytes(buf, off);
-                    break;
-                case NzType.NzTypeTime:
-                    parsers[i] = (buf: Buffer, off: number) => TypeConversions.timeRecvFloat(buf, off);
-                    break;
-                case NzType.NzTypeInterval:
-                    parsers[i] = (buf: Buffer, off: number) => TypeConversions.intervalRecvFloat(buf, off);
-                    break;
-                case NzType.NzTypeTimeTz:
-                    parsers[i] = (buf: Buffer, off: number) => TypeConversions.timetzOutput(buf, fldLen, off);
-                    break;
-                case NzType.NzTypeTimestamp:
-                    parsers[i] = (buf: Buffer, off: number) => TypeConversions.toDateTimeFrom8Bytes(buf, off);
-                    break;
-                case NzType.NzTypeBool:
-                    parsers[i] = (buf: Buffer, off: number) => buf[off] === 0x01;
-                    break;
-                case NzType.NzTypeNumeric: {
-                    const precision = this._tupdesc.getFieldPrecision(i);
-                    const scale = this._tupdesc.getFieldScale(i);
-                    const digitCount = this._tupdesc.getNumericDigitCount(i);
-                    parsers[i] = (buf: Buffer, off: number) =>
-                        TypeConversions.getCsNumeric(buf, precision, scale, digitCount, off);
-                    break;
-                }
-                default:
-                    parsers[i] = (buf: Buffer, off: number) => buf.toString('utf8', off, off + fldLen);
-                    break;
-            }
-
-            if (CACHEABLE_DBOS_TYPES.has(fldType)) {
-                this._valueCaches[i] = this._newValueCache();
-            }
-        }
-
-        // Wrap cacheable parsers: the key is the exact encoded field bytes, so
-        // repeated values never allocate a decoded string/date/numeric.
-        for (let i = 0; i < numFields; i++) {
-            const cache = this._valueCaches[i];
-            if (cache === undefined || cache === null) continue;
-            const parser = parsers[i];
-            const fldType = this._tupdesc.fieldType[i];
-            if (VARYING_DBOS_TYPES.has(fldType)) {
-                parsers[i] = (buf: Buffer, off: number) => {
-                    const start = off + 2;
-                    const end = off + buf.readUInt16LE(off);
-                    const cached = cache.get(buf, start, end);
-                    if (cached !== undefined) return cached;
-                    const parsed = parser(buf, off);
-                    cache.set(buf, start, end, parsed);
-                    return parsed;
-                };
-            } else {
-                const width = dbosFixedWidth(this._tupdesc, i);
-                if (width <= 0) continue;
-                parsers[i] = (buf: Buffer, off: number) => {
-                    const end = off + width;
-                    const cached = cache.get(buf, off, end);
-                    if (cached !== undefined) return cached;
-                    const parsed = parser(buf, off);
-                    cache.set(buf, off, end, parsed);
-                    return parsed;
-                };
-            }
-        }
-
-        return parsers;
-    }
-
-    private _parseFieldByTypeInPlace(
-        buffer: Buffer,
-        offset: number,
-        fldType: number,
-        fldLen: number,
-        fieldIdx: number
-    ): unknown {
-        switch (fldType) {
-            case NzType.NzTypeChar:
-                return buffer.toString('latin1', offset, offset + fldLen).trimEnd();
-            case NzType.NzTypeNChar:
-            case NzType.NzTypeNVarChar: {
-                const cursize = buffer.readUInt16LE(offset) - 2;
-                return buffer.toString('utf8', offset + 2, offset + 2 + cursize);
-            }
-            case NzType.NzTypeVarChar:
-            case NzType.NzTypeVarFixedChar: {
-                const s = buffer.readUInt16LE(offset) - 2;
-                return buffer.toString('latin1', offset + 2, offset + 2 + s);
-            }
-            case NzType.NzTypeVarBinary: {
-                const s = buffer.readUInt16LE(offset) - 2;
-                return Buffer.from(buffer.subarray(offset + 2, offset + 2 + s));
-            }
-            case NzType.NzTypeBinary:
-                return Buffer.from(buffer.subarray(offset, offset + fldLen));
-            case NzType.NzTypeInt8:
-                return buffer.readBigInt64LE(offset);
-            case NzType.NzTypeInt:
-                return buffer.readInt32LE(offset);
-            case NzType.NzTypeInt2:
-                return buffer.readInt16LE(offset);
-            case NzType.NzTypeInt1:
-                return buffer.readInt8(offset);
-            case NzType.NzTypeDouble:
-                return buffer.readDoubleLE(offset);
-            case NzType.NzTypeFloat:
-                return buffer.readFloatLE(offset);
-            case NzType.NzTypeDate:
-                return TypeConversions.toDateTimeFrom4Bytes(buffer, offset);
-            case NzType.NzTypeTime:
-                return TypeConversions.timeRecvFloat(buffer, offset);
-            case NzType.NzTypeInterval:
-                return TypeConversions.intervalRecvFloat(buffer, offset);
-            case NzType.NzTypeTimeTz:
-                return TypeConversions.timetzOutput(buffer, fldLen, offset);
-            case NzType.NzTypeTimestamp:
-                return TypeConversions.toDateTimeFrom8Bytes(buffer, offset);
-            case NzType.NzTypeBool:
-                return buffer[offset] === 0x01;
-            case NzType.NzTypeNumeric: {
-                const p = this._tupdesc.getFieldPrecision(fieldIdx);
-                const s = this._tupdesc.getFieldScale(fieldIdx);
-                const c = this._tupdesc.getNumericDigitCount(fieldIdx);
-                return TypeConversions.getCsNumeric(buffer, p, s, c, offset);
-            }
-            default:
-                return buffer.toString('utf8', offset, offset + fldLen);
         }
     }
 }
