@@ -70,20 +70,29 @@ export class NzDate extends Date {
     }
 }
 
+const MICROSECONDS = Symbol('microseconds');
+
 /** Immutable TIMESTAMP value, preserving the wire microseconds. */
 export class NzTimestamp extends NzDate {
-    /** Microsecond fraction of the second (0..999999); non-enumerable. */
-    declare readonly microseconds: number;
+    private readonly [MICROSECONDS]: number;
 
     constructor(ms: number, microseconds: number) {
         super(ms, false);
-        Object.defineProperty(this, 'microseconds', {
-            value: microseconds,
-            enumerable: false,
-            configurable: false,
-            writable: false,
-        });
+        this[MICROSECONDS] = microseconds;
         Object.freeze(this);
+    }
+
+    /**
+     * Microsecond fraction of the second (0..999999).
+     *
+     * A prototype getter over a symbol-keyed field, not an own
+     * `defineProperty` value: the wire path creates one timestamp per distinct
+     * instant, and `defineProperty` was ~2/3 of the construction cost. A symbol
+     * key keeps the property invisible to `Object.keys`, JSON and
+     * `propertyIsEnumerable`, the same public shape as before.
+     */
+    get microseconds(): number {
+        return this[MICROSECONDS];
     }
 }
 

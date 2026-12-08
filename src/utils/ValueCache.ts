@@ -49,7 +49,7 @@ export class ValueCache<T> {
     private readonly buckets = new Map<number, Entry<T>[]>();
     private readonly maxEntries: number;
     private readonly maxKeyBytes: number;
-    private readonly probeLookups: number;
+    private probeLookups: number;
     private readonly diag?: Record<string, number>;
 
     private entries = 0;
@@ -156,6 +156,20 @@ export class ValueCache<T> {
         const value = create();
         this.set(buf, start, end, value);
         return value;
+    }
+
+    /**
+     * Decides once per column whether the normal probe should be shortened:
+     * after `minLookups` cells with zero hits the column gets `extraLookups`
+     * more chances instead of the full default probe. Columns that already hit
+     * keep their probe untouched. Returns true when the column needs no
+     * further attention.
+     */
+    retuneAfterQuietProbe(minLookups: number, extraLookups: number): boolean {
+        if (!this.enabled) return true;
+        if (this.lookups < minLookups) return false;
+        if (this.hits === 0) this.probeLookups = Math.min(this.probeLookups, this.lookups + extraLookups);
+        return true;
     }
 
     private recordHit(): void {

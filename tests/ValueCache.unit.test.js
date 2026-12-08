@@ -88,6 +88,48 @@ describe('ValueCache', () => {
         cache.getOrCreate(Buffer.from('c'), 0, 1, () => 'c');
         expect(cache.size).toBe(2);
     });
+
+    const uniqueKey = (i) => {
+        const key = Buffer.allocUnsafe(4);
+        key.writeUInt32LE(i);
+        return key;
+    };
+
+    test('a quiet column shortens its probe after the first rows', () => {
+        const diag = {
+            valueCacheHits: 0,
+            valueCacheMisses: 0,
+            valueCacheInsertions: 0,
+            valueCacheRejected: 0,
+            valueCacheDisabledColumns: 0,
+        };
+        const cache = new ValueCache(diag, 2048, 64, 8192);
+        for (let i = 0; i < 1024; i++) cache.get(uniqueKey(i), 0, 4);
+        expect(cache.retuneAfterQuietProbe(1024, 512)).toBe(true);
+        // Without the retune this column would need 8192 lookups to give up.
+        for (let i = 1024; i < 1536; i++) cache.get(uniqueKey(i), 0, 4);
+        expect(cache.isEnabled).toBe(false);
+        expect(diag.valueCacheDisabledColumns).toBe(1);
+    });
+
+    test('a column that already hit keeps the full probe', () => {
+        const diag = {
+            valueCacheHits: 0,
+            valueCacheMisses: 0,
+            valueCacheInsertions: 0,
+            valueCacheRejected: 0,
+            valueCacheDisabledColumns: 0,
+        };
+        const cache = new ValueCache(diag, 2048, 64, 8192);
+        const repeated = Buffer.from('repeat', 'latin1');
+        cache.set(repeated, 0, repeated.length, 'repeat');
+        cache.get(repeated, 0, repeated.length); // one hit
+        for (let i = 0; i < 1023; i++) cache.get(uniqueKey(i), 0, 4);
+        expect(cache.retuneAfterQuietProbe(1024, 512)).toBe(true);
+        // Past the shortened probe point, still enabled because it had a hit.
+        for (let i = 1023; i < 2000; i++) cache.get(uniqueKey(i), 0, 4);
+        expect(cache.isEnabled).toBe(true);
+    });
 });
 
 describe('immutable temporal values', () => {

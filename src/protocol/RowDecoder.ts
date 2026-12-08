@@ -65,6 +65,17 @@ const FIELD_VARYING = 1;
 const FIELD_AFTER_FIXED = 2;
 
 /**
+ * Cells inspected before shortening the probe of a column with no hits.
+ * One batch is not representative: the fact fixture's timestamps are 1024
+ * unique rows followed by only 1281 distinct values overall, so a hard early
+ * disable would lose a very profitable cache. The column gets a short
+ * probation instead and the normal 2% hit-rate probe decides.
+ */
+const CACHE_RETUNE_ROWS = 1024;
+/** Extra lookups granted after that probation before the normal probe fires. */
+const CACHE_RETUNE_LOOKUPS = 512;
+
+/**
  * Storage width of a fixed-size DBOS field.
  *
  * `fieldSize` is the *definition* size: for NUMERIC it packs precision/scale,
@@ -146,6 +157,8 @@ export class RowDecoder {
     private _dbosRowPlan: DbosRowPlan | null = null;
     private _valueCaches: (ValueCache<unknown> | null)[] = [];
     private _varOffsetsScratch: number[] = [];
+    /** Cacheable columns whose probe is shortened after a quiet first 1024 cells. */
+    private _pendingCacheRetune: number[] | null = null;
 
     constructor(options: RowDecoderOptions) {
         this._diag = options.diagnostics;
@@ -169,6 +182,7 @@ export class RowDecoder {
         this._textBufferParsers = null;
         this._binaryFieldParsers = null;
         this._dbosRowPlan = null;
+        this._pendingCacheRetune = null;
         this._tupdesc.clear();
     }
 
@@ -625,12 +639,14 @@ export class RowDecoder {
 
         // Wrap cacheable parsers: the key is the exact encoded field bytes, so
         // repeated values never allocate a decoded string/date/numeric.
+        this._pendingCacheRetune = [];
         for (let i = 0; i < numFields; i++) {
             const cache = this._valueCaches[i];
             if (cache === undefined || cache === null) continue;
             const parser = parsers[i];
             const fldType = this._tupdesc.fieldType[i];
             if (VARYING_DBOS_TYPES.has(fldType)) {
+                this._pendingCacheRetune.push(i);
                 parsers[i] = (buf: Buffer, off: number) => {
                     const start = off + 2;
                     const end = off + buf.readUInt16LE(off);
@@ -643,6 +659,7 @@ export class RowDecoder {
             } else {
                 const width = dbosFixedWidth(this._tupdesc, i);
                 if (width <= 0) continue;
+                this._pendingCacheRetune.push(i);
                 parsers[i] = (buf: Buffer, off: number) => {
                     const end = off + width;
                     const cached = cache.get(buf, off, end);
@@ -655,6 +672,25 @@ export class RowDecoder {
         }
 
         return parsers;
+    }
+
+    /**
+     * After the first cells, shortens the probe of columns with no hits: a
+     * high-cardinality column then stops paying the cache wrapper after ~1.5k
+     * cells instead of 8k. Columns that repeated keep the full probe.
+     */
+    private _retunePendingCaches(): void {
+        const pending = this._pendingCacheRetune;
+        if (!pending) return;
+        let kept = 0;
+        for (let p = 0; p < pending.length; p++) {
+            const cache = this._valueCaches[pending[p]];
+            if (cache && !cache.retuneAfterQuietProbe(CACHE_RETUNE_ROWS, CACHE_RETUNE_LOOKUPS)) {
+                pending[kept++] = pending[p];
+            }
+        }
+        pending.length = kept;
+        if (kept === 0) this._pendingCacheRetune = null;
     }
 
     /**
@@ -822,6 +858,7 @@ export class RowDecoder {
         }
 
         this._diag.tryReadDbosBatchRows += rows.length;
+        this._retunePendingCaches();
         return { rows, next: offset };
     }
 
