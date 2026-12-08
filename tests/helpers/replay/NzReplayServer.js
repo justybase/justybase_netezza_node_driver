@@ -16,6 +16,18 @@ const net = require('net');
 
 const QUERY_TAG = 0x50; // 'P'
 
+/**
+ * Statements the driver sends on every connect (session bootstrap). Recorded
+ * fixtures were captured without them, so answering from the fixture stream
+ * would shift every later response by one. The canned reply is what the
+ * appliance sends for a SET: CommandComplete("SET") + ReadyForQuery.
+ */
+const BOOTSTRAP_STATEMENTS = new Set(["set nz_encoding to 'utf8'", "set DateStyle to 'ISO'"]);
+const SET_RESPONSE = Buffer.from([
+    0x43, 0, 0, 0, 1, 0, 0, 0, 4, 0x53, 0x45, 0x54, 0, // CommandComplete "SET"
+    0x5a, 0, 0, 0, 1, // ReadyForQuery (the status lives in the length word)
+]);
+
 class NzReplayServer {
     /**
      * @param {{handshake: Buffer, responses: Buffer[]}} fixture
@@ -78,9 +90,14 @@ class NzReplayServer {
                 if (pending[offset] === QUERY_TAG) {
                     const end = pending.indexOf(0, offset + 5);
                     if (end < 0) break;
-                    this.queries.push(pending.toString('utf8', offset + 5, end));
+                    const sql = pending.toString('utf8', offset + 5, end);
+                    this.queries.push(sql);
                     offset = end + 1;
-                    this._send(socket, responses[Math.min(nextResponse++, responses.length - 1)]);
+                    if (BOOTSTRAP_STATEMENTS.has(sql)) {
+                        this._send(socket, SET_RESPONSE);
+                    } else {
+                        this._send(socket, responses[Math.min(nextResponse++, responses.length - 1)]);
+                    }
                 } else {
                     const len = pending.readInt32BE(offset);
                     if (len < 4) {
