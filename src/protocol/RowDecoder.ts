@@ -16,7 +16,12 @@ import type { CachedRowDescription, ColumnInfo } from './messages';
 import { NzProtocolError } from './ProtocolLength';
 import { NzType } from './constants';
 import * as TypeConversions from '../types/TypeConversions';
-import { decodeLatin1, decodeUtf8 } from '../utils/textDecode';
+import {
+    charVarcharDecoder,
+    decodeLatin1,
+    decodeUtf8,
+    type CharVarcharEncoding,
+} from '../utils/textDecode';
 import { ValueCache } from '../utils/ValueCache';
 import type { Diagnostics } from '../diagnostics';
 
@@ -136,6 +141,11 @@ export interface RowDecoderOptions {
     diagnostics: Diagnostics;
     /** Whether repeated immutable values may be deduplicated. */
     valueCacheEnabled: boolean;
+    /**
+     * Charset of DBOS CHAR/VARCHAR bytes (NCHAR/NVARCHAR are always UTF-8).
+     * Defaults to `latin1`, the historical behaviour.
+     */
+    charVarcharEncoding?: CharVarcharEncoding;
 }
 
 /**
@@ -148,6 +158,7 @@ export interface RowDecoderOptions {
 export class RowDecoder {
     private readonly _diag: Diagnostics;
     private readonly _valueCacheEnabled: boolean;
+    private readonly _charVarcharDecoder: (buf: Buffer, start: number, end: number) => string;
 
     private readonly _tupdesc = new DbosTupleDesc();
     private _rowDescription: ColumnInfo[] | null = null;
@@ -163,6 +174,7 @@ export class RowDecoder {
     constructor(options: RowDecoderOptions) {
         this._diag = options.diagnostics;
         this._valueCacheEnabled = options.valueCacheEnabled;
+        this._charVarcharDecoder = charVarcharDecoder(options.charVarcharEncoding ?? 'latin1');
     }
 
     /** Descriptor of the current binary result set (filled by `parseTupleDescriptor`). */
@@ -557,7 +569,10 @@ export class RowDecoder {
 
             switch (fldType) {
                 case NzType.NzTypeChar:
-                    parsers[i] = (buf: Buffer, off: number) => decodeLatin1(buf, off, off + fldLen).trimEnd();
+                    // Fixed-width CHAR keeps the server's blank padding: the
+                    // padding is part of the value, matching Python and Java.
+                    parsers[i] = (buf: Buffer, off: number) =>
+                        this._charVarcharDecoder(buf, off, off + fldLen);
                     break;
                 case NzType.NzTypeNChar:
                 case NzType.NzTypeNVarChar:
@@ -570,7 +585,7 @@ export class RowDecoder {
                 case NzType.NzTypeVarFixedChar:
                     parsers[i] = (buf: Buffer, off: number) => {
                         const cursize = buf.readUInt16LE(off) - 2;
-                        return decodeLatin1(buf, off + 2, off + 2 + cursize);
+                        return this._charVarcharDecoder(buf, off + 2, off + 2 + cursize);
                     };
                     break;
                 case NzType.NzTypeVarBinary: {
@@ -765,7 +780,7 @@ export class RowDecoder {
     ): unknown {
         switch (fldType) {
             case NzType.NzTypeChar:
-                return buffer.toString('latin1', offset, offset + fldLen).trimEnd();
+                return this._charVarcharDecoder(buffer, offset, offset + fldLen);
             case NzType.NzTypeNChar:
             case NzType.NzTypeNVarChar: {
                 const cursize = buffer.readUInt16LE(offset) - 2;
@@ -774,7 +789,7 @@ export class RowDecoder {
             case NzType.NzTypeVarChar:
             case NzType.NzTypeVarFixedChar: {
                 const s = buffer.readUInt16LE(offset) - 2;
-                return buffer.toString('latin1', offset + 2, offset + 2 + s);
+                return this._charVarcharDecoder(buffer, offset + 2, offset + 2 + s);
             }
             case NzType.NzTypeVarBinary: {
                 const s = buffer.readUInt16LE(offset) - 2;

@@ -15,6 +15,8 @@ import type { ColumnInfo, ResponseMessage } from './protocol/messages';
 import { createNzDatabaseError } from './errors/NzDatabaseError';
 import { substituteParameters } from './protocol/sqlParameters';
 import { parseConnectionString } from './connectionString';
+import { buildClientInfoStatement, detectOsUser, assertClientOsUserSupported } from './clientInfo';
+import { normalizeCharVarcharEncoding, type CharVarcharEncoding } from './utils/textDecode';
 import { ExternalTableHandler, type ExternalTableIO } from './external/ExternalTableHandler';
 import { NzMetadata } from './metadata/NzMetadata';
 import { normalizeClientType } from './clientTypes';
@@ -132,6 +134,25 @@ export interface NzConnectionConfig {
      * Fields set explicitly in the config still take precedence.
      */
     clientMetadata?: boolean;
+    /**
+     * Report the local OS account through the startup statement the ODBC and C#
+     * drivers send, so `_V_SESSION.CLIENT_OS_USERNAME` names the client login.
+     *
+     * Netezza has no handshake field for this: the server copies the text after
+     * `OS Username: ` out of a statement into the session row. The handshake
+     * fields above are a separate, older path that the server ignores for this
+     * column.
+     *
+     * Defaults to `false` - this is a disclosure of the local account name, so
+     * opting in is explicit. Independent of `clientMetadata`.
+     */
+    sendClientOsUser?: boolean;
+    /**
+     * Charset of DBOS CHAR/VARCHAR bytes. Netezza's non-Unicode database
+     * charset is LATIN9; the default stays `latin1` for compatibility.
+     * NCHAR/NVARCHAR are always UTF-8. Use `latin9` for a LATIN9 database.
+     */
+    charVarcharEncoding?: CharVarcharEncoding;
     /** Numeric Netezza client type sent in the handshake (default: Node, 15) */
     clientType?: number;
     /**
@@ -342,7 +363,10 @@ class NzConnection extends EventEmitter {
         // Copy the caller's object: the constructor normalises fields in place,
         // and mutating an object the caller still owns is surprising.
         this.config = typeof config === 'string' ? parseConnectionString(config) : { ...config };
-        normalizeClientType(this.config.clientType);
+        const clientType = normalizeClientType(this.config.clientType);
+        // Fail before any socket is opened: the appliance ignores the marker for
+        // client types it maps to "unknown", which is this driver's default.
+        assertClientOsUserSupported(this.config.sendClientOsUser, clientType);
         // `sslmode` is the higher-level spelling: when the caller used it, derive
         // the handshake level from it unless they also gave an explicit level.
         if (this.config.sslMode !== undefined) {
@@ -364,9 +388,15 @@ class NzConnection extends EventEmitter {
         this.config.rejectUnauthorized = tlsPolicy.rejectUnauthorized;
         this._verifyHostname = tlsPolicy.verifyHostname;
         this._initBuffer();
+        if (this.config.charVarcharEncoding !== undefined) {
+            this.config.charVarcharEncoding = normalizeCharVarcharEncoding(
+                this.config.charVarcharEncoding
+            );
+        }
         this._decoder = new RowDecoder({
             diagnostics: this._diag,
             valueCacheEnabled: this.config.valueCache !== false,
+            charVarcharEncoding: this.config.charVarcharEncoding,
         });
         this._external = new ExternalTableHandler(this._createExternalTableIO(), {
             exportDirectory: this.config.externalTableDirectory,
@@ -512,6 +542,17 @@ class NzConnection extends EventEmitter {
                     this._inTransaction = false;
                     this._backendProcessId = handshake.backendProcessId;
                     this._backendSecretKey = handshake.backendSecretKey;
+                    // Match the other drivers: text results are UTF-8 and
+                    // text DATE/TIMESTAMP values use ISO regardless of the
+                    // database or user default.
+                    await this._bootstrapSession();
+                    if (connectionTimedOut) return;
+                    // Opt-in: the same startup statement the ODBC and C# drivers
+                    // send, which is the only thing that fills
+                    // _V_SESSION.CLIENT_OS_USERNAME. A failure here fails the
+                    // connection, matching those drivers.
+                    await this._reportClientOsUser();
+                    if (connectionTimedOut) return;
                     resolve();
                 } catch (err) {
                     clearConnectionTimeout();
@@ -532,6 +573,40 @@ class NzConnection extends EventEmitter {
                 this.emit('close');
             });
         });
+    }
+
+    /**
+     * Put the session in the state every other driver establishes on connect:
+     * UTF-8 text results and ISO date rendering. Without these the same query
+     * can decode differently depending on the database or user defaults.
+     */
+    private async _bootstrapSession(): Promise<void> {
+        await this.createCommand("set nz_encoding to 'utf8'").execute();
+        await this.createCommand("set DateStyle to 'ISO'").execute();
+    }
+
+    /**
+     * Report the local OS account through the startup statement the ODBC and C#
+     * drivers send.
+     *
+     * Netezza has no handshake field for this: the server copies the text after
+     * `OS Username: ` out of a statement into `_V_SESSION.CLIENT_OS_USERNAME`.
+     * An explicit `osUser` wins over the detected login, and `clientMetadata`
+     * is independent - it only empties the handshake fields.
+     */
+    private async _reportClientOsUser(): Promise<void> {
+        if (this.config.sendClientOsUser !== true) return;
+        const osUser = this.config.osUser !== undefined ? this.config.osUser : detectOsUser();
+        // A blank value fills nothing, so skip the round trip entirely.
+        if (!osUser) return;
+        const reader = await this.createCommand(buildClientInfoStatement(osUser)).executeReader();
+        try {
+            if (await reader.read()) {
+                debug('Server version', reader.getValue(0));
+            }
+        } finally {
+            await reader.close();
+        }
     }
 
     async cancel(internalGen?: number): Promise<void> {

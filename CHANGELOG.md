@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `sendClientOsUser` (object option and `?sendClientOsUser=` connection-string
+  key, default `false`). When on, the driver sends the same startup statement the
+  vendor ODBC driver and the C# driver send, which is what fills
+  `_V_SESSION.CLIENT_OS_USERNAME`; it reads and discards the row, so the
+  connection is left idle. Off by default because it discloses the local account
+  name. Requires a `clientType` the appliance parses for the marker (`2`, `3`,
+  `9`, `11`, `12`, `13`); the driver's default `15` is mapped to `unknown` and
+  skipped by the server, so `true` with an unsupported type throws `RangeError`
+  at construction instead of silently leaving the column empty.
 - Subpath entry points: `@justybase/netezza-driver/pool`,
   `/metadata`, `/types` and `/errors`. Each resolves in both ESM and CommonJS
   with per-condition declarations, and re-exports the same objects as the root,

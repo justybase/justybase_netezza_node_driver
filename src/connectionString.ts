@@ -1,5 +1,6 @@
 import type { NzConnectionConfig } from './NzConnection';
 import { normalizeSecurityLevel } from './securityLevel';
+import { normalizeCharVarcharEncoding } from './utils/textDecode';
 import { normalizeSslMode, resolveTlsPolicy, sslModeToSecurityLevel, type SslModeValue } from './sslMode';
 
 export { sslModeToSecurityLevel } from './sslMode';
@@ -130,6 +131,15 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
             case 'clientmetadata':
             case 'client_metadata':
                 config.clientMetadata = parseBoolean(value, 'clientMetadata');
+                break;
+            case 'sendclientosuser':
+            case 'send_client_os_user':
+                config.sendClientOsUser = parseBoolean(value, 'sendClientOsUser');
+                break;
+            case 'charvarcarencoding':
+            case 'char_varchar_encoding':
+            case 'charvarencoding':
+                config.charVarcharEncoding = normalizeCharVarcharEncoding(value);
                 break;
             default:
                 break;

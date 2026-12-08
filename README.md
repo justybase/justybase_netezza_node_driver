@@ -515,9 +515,35 @@ const connection = new NzConnection({
 ```
 
 Note that the server derives `_V_SESSION.CLIENT_HOST` from reverse DNS, not from
-`clientHostName`, so that column is populated regardless. Some servers also read
-the OS login from a SQL literal such as `'OS Username: <value>'` for certain
-client types; the driver never sends such a statement.
+`clientHostName`, so that column is populated regardless.
+
+### Reporting the client OS account
+
+The three handshake fields above do **not** fill
+`_V_SESSION.CLIENT_OS_USERNAME`. The server fills that column by copying the text
+after `OS Username: ` out of the text of a statement, which is what the vendor
+ODBC driver and the C# driver do on connect.
+
+Set `sendClientOsUser: true` (or `?sendClientOsUser=true`) to send that same
+startup statement and read its row. It is **off by default** because it discloses
+the local account name:
+
+```typescript
+const connection = new NzConnection({
+    // ...
+    clientType: 13, // required; see below
+    sendClientOsUser: true,
+});
+```
+
+`clientType` must be one the appliance parses for the marker: `2`, `3`, `9`,
+`11`, `12` or `13`. This driver's default is `15`, which the server maps to
+`unknown` and skips entirely, so the statement would succeed while leaving the
+column empty. Rather than fail silently, `sendClientOsUser: true` with an
+unsupported type throws `RangeError` when the connection object is constructed.
+An explicit `osUser` is used as the reported value when set.
+
+This is separate from `clientMetadata`, which only blanks the handshake fields.
 
 ## Design & lineage
 
