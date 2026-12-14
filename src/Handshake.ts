@@ -10,6 +10,7 @@ import { createNzDatabaseError } from './errors/NzDatabaseError';
 import { SocketTransport } from './transport/SocketTransport';
 import { normalizeClientType } from './clientTypes';
 import { SecurityLevel, type SecurityLevelValue } from './securityLevel';
+import { resolveTlsServerName } from './sslMode';
 import { validateProtocolLength, validateProtocolLengthAfterOverhead } from './protocol/ProtocolLength';
 import createDebug from 'debug';
 
@@ -43,6 +44,12 @@ const isLegacyErrorTextByte = (byte: number): boolean =>
 interface HandshakeOptions {
     securityLevel?: SecurityLevelValue;
     sslCerFilePath?: string;
+    /**
+     * Host name presented for TLS SNI and certificate host-name checking
+     * instead of the dialed host. TCP still dials the configured host.
+     * Mirrors the .NET/Rust drivers' `SslTargetHost`.
+     */
+    sslTargetHost?: string;
     rejectUnauthorized?: boolean;
     /**
      * Application name reported to Netezza for Guardium audit / system table visibility.
@@ -295,9 +302,12 @@ class Handshake {
             // certificate issued for a DNS name would never match an IP-literal
             // connection and `verify-full` would be a lie. An IP literal is not
             // a valid SNI name, so it is only used for identity checking.
-            if (this._host) {
-                if (net.isIP(this._host) === 0) sslOptions.servername = this._host;
-                const expectedHost = this._host;
+            // `sslTargetHost` replaces the dialed host for both purposes when
+            // they differ (loopback SSH tunnel, proxy, port forward); the
+            // socket itself is already connected to the dialed host.
+            const expectedHost = resolveTlsServerName(this._host, this._options.sslTargetHost);
+            if (expectedHost) {
+                if (net.isIP(expectedHost) === 0) sslOptions.servername = expectedHost;
                 if (this._options.verifyHostname === true) {
                     sslOptions.checkServerIdentity = (_hostname, cert) => tls.checkServerIdentity(expectedHost, cert);
                 } else if (sslOptions.rejectUnauthorized) {

@@ -102,6 +102,15 @@ export interface NzConnectionConfig {
     securityLevel?: SecurityLevelValue;
     sslCerFilePath?: string;
     /**
+     * Host name presented for TLS SNI and matched against the server
+     * certificate (with `sslmode=verify-full`) instead of the dialed
+     * `host`. Set it when the connection dials a different address than
+     * the certificate names — for example a loopback SSH tunnel
+     * (`host: '127.0.0.1'`) to a server whose certificate names its real
+     * host. TCP dialing still uses `host`. Defaults to `host`.
+     */
+    sslTargetHost?: string;
+    /**
      * When true (default), the TLS layer verifies the server certificate against
      * the system CA store (or against `sslCerFilePath` if provided).
      *
@@ -389,9 +398,7 @@ class NzConnection extends EventEmitter {
         this._verifyHostname = tlsPolicy.verifyHostname;
         this._initBuffer();
         if (this.config.charVarcharEncoding !== undefined) {
-            this.config.charVarcharEncoding = normalizeCharVarcharEncoding(
-                this.config.charVarcharEncoding
-            );
+            this.config.charVarcharEncoding = normalizeCharVarcharEncoding(this.config.charVarcharEncoding);
         }
         this._decoder = new RowDecoder({
             diagnostics: this._diag,

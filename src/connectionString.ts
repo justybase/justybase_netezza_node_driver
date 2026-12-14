@@ -1,7 +1,13 @@
 import type { NzConnectionConfig } from './NzConnection';
 import { normalizeSecurityLevel } from './securityLevel';
 import { normalizeCharVarcharEncoding } from './utils/textDecode';
-import { normalizeSslMode, resolveTlsPolicy, sslModeToSecurityLevel, type SslModeValue } from './sslMode';
+import {
+    normalizeSslMode,
+    resolveTlsPolicy,
+    resolveTlsServerName,
+    sslModeToSecurityLevel,
+    type SslModeValue,
+} from './sslMode';
 
 export { sslModeToSecurityLevel } from './sslMode';
 
@@ -99,6 +105,14 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
             case 'ssl_cert':
             case 'sslcert':
                 config.sslCerFilePath = value;
+                break;
+            case 'ssltargethost':
+            case 'ssl_target_host':
+            case 'tlstargethost':
+            case 'tls_target_host':
+                // Validated (and trimmed) here so a mistyped value fails at
+                // parse time, not mid-handshake; empty means "use host".
+                config.sslTargetHost = resolveTlsServerName('', value) || undefined;
                 break;
             case 'rejectunauthorized':
             case 'reject_unauthorized':

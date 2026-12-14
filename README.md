@@ -334,6 +334,13 @@ than a preference. `rejectUnauthorized` accepts `true`/`false` in any case
 (`yes`/`no`, `on`/`off`, `1`/`0`); anything else is an error instead of being
 read as `false`.
 
+The hostname checked for `verify-full` is the dialed `host` unless
+`sslTargetHost` (object option or `?sslTargetHost=`) names another one: it
+is presented for SNI and matched against the certificate, while TCP still
+dials `host`. Use it when the connection goes through a loopback SSH tunnel
+or another forwarder whose address the certificate does not name, e.g.
+`nz://user:pass@127.0.0.1:15480/db?sslmode=verify-full&sslTargetHost=nps.example`.
+
 ## Connection Pool (NzPool)
 
 ```typescript

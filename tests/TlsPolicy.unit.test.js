@@ -5,12 +5,17 @@
  */
 
 const { EventEmitter } = require('events');
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const tls = require('tls');
 const { Handshake } = require('../dist/cjs/Handshake');
 const { parseConnectionString } = require('../dist/cjs/connectionString');
 const {
     SslMode,
     normalizeSslMode,
     resolveTlsPolicy,
+    resolveTlsServerName,
     sslModeToSecurityLevel,
 } = require('../dist/cjs/sslMode');
 
@@ -253,5 +258,151 @@ describe('handshake security policy enforcement', () => {
 
     test('PreferredSecuredSession accepts a plaintext session', async () => {
         await expect(secureSessionAnswer('N', 'PreferredSecuredSession')).resolves.toBe(true);
+    });
+});
+
+describe('resolveTlsServerName', () => {
+    test('defaults to the dialed host', () => {
+        expect(resolveTlsServerName('127.0.0.1')).toBe('127.0.0.1');
+        expect(resolveTlsServerName('127.0.0.1', '')).toBe('127.0.0.1');
+        expect(resolveTlsServerName('127.0.0.1', '   ')).toBe('127.0.0.1');
+    });
+
+    test('the configured target wins and is trimmed', () => {
+        expect(resolveTlsServerName('127.0.0.1', '  nps.example ')).toBe('nps.example');
+    });
+
+    test('embedded whitespace is rejected', () => {
+        expect(() => resolveTlsServerName('127.0.0.1', 'nz prod')).toThrow(
+            /Invalid sslTargetHost/
+        );
+    });
+});
+
+describe('connection string sslTargetHost', () => {
+    test.each(['sslTargetHost', 'ssl_target_host', 'tlsTargetHost', 'TLS_TARGET_HOST'])(
+        '%s parses and leaves the dialed host unchanged',
+        (key) => {
+            const config = parseConnectionString(`nz://u:p@127.0.0.1/db?${key}=nps.example`);
+            expect(config.sslTargetHost).toBe('nps.example');
+            expect(config.host).toBe('127.0.0.1');
+        }
+    );
+
+    test('absent by default', () => {
+        expect(parseConnectionString('nz://u:p@h/db').sslTargetHost).toBeUndefined();
+    });
+
+    test('embedded whitespace is rejected at parse time', () => {
+        expect(() => parseConnectionString('nz://u:p@h/db?sslTargetHost=nz%20prod')).toThrow(
+            /Invalid sslTargetHost/
+        );
+    });
+});
+
+describe('TLS upgrade against sslTargetHost', () => {
+    const certPath = path.join(__dirname, 'fixtures', 'tls', 'localhost-cert.pem');
+    const keyPath = path.join(__dirname, 'fixtures', 'tls', 'localhost-key.pem');
+
+    // Paused-mode exact reads: the client sends its TLS ClientHello
+    // immediately after the SSL_CONNECT frame, so surplus bytes must stay
+    // in the stream buffer for the TLSSocket that takes over this socket.
+    // A flowing 'data' reader would swallow the ClientHello and deadlock.
+    function readExact(socket, count) {
+        return new Promise((resolve, reject) => {
+            const tryRead = () => {
+                const buf = socket.read(count);
+                if (buf) {
+                    socket.off('readable', tryRead);
+                    socket.off('error', onError);
+                    resolve(buf);
+                }
+            };
+            const onError = (err) => {
+                socket.off('readable', tryRead);
+                reject(err);
+            };
+            socket.on('readable', tryRead);
+            socket.on('error', onError);
+            tryRead();
+        });
+    }
+
+    async function readFrame(socket) {
+        const head = await readExact(socket, 4);
+        const rest = await readExact(socket, head.readInt32BE(0) - 4);
+        return rest.readInt16BE(0);
+    }
+
+    /**
+     * Minimal scripted peer for `connSecureSession`: HSV2 SSL negotiate →
+     * 'S' → TLS server socket (fixture cert: SAN DNS localhost, IP
+     * 127.0.0.1) → 'N'. Returns the opcodes it saw and the SNI names sent.
+     */
+    async function runUpgrade(sslTargetHost) {
+        const cert = fs.readFileSync(certPath);
+        const key = fs.readFileSync(keyPath);
+        const seenSni = [];
+        const seenOpcodes = [];
+        const tlsServer = tls.createServer(
+            {
+                cert,
+                key,
+                SNICallback: (servername, callback) => {
+                    seenSni.push(servername);
+                    callback(null);
+                },
+            },
+            (secureSocket) => {
+                secureSocket.on('error', () => {});
+                secureSocket.write('N');
+            }
+        );
+        tlsServer.on('tlsClientError', () => {});
+
+        const netServer = net.createServer((socket) => {
+            socket.on('error', () => {});
+            (async () => {
+                seenOpcodes.push(await readFrame(socket)); // HSV2_SSL_NEGOTIATE
+                socket.write('S');
+                seenOpcodes.push(await readFrame(socket)); // HSV2_SSL_CONNECT
+                tlsServer.emit('connection', socket);
+            })().catch(() => {});
+        });
+        await new Promise((resolve) => netServer.listen(0, '127.0.0.1', resolve));
+        const { port } = netServer.address();
+
+        const socket = new net.Socket();
+        try {
+            await new Promise((resolve, reject) => {
+                socket.once('error', reject);
+                socket.connect(port, '127.0.0.1', resolve);
+            });
+            const handshake = new Handshake(socket, socket, '127.0.0.1', {
+                securityLevel: 'OnlySecuredSession',
+                verifyHostname: true,
+                rejectUnauthorized: true,
+                sslCerFilePath: certPath,
+                sslTargetHost,
+            });
+            const result = await handshake.connSecureSession();
+            return { result, seenSni, seenOpcodes };
+        } finally {
+            socket.destroy();
+            netServer.closeAllConnections?.();
+            await new Promise((resolve) => netServer.close(resolve));
+            tlsServer.close();
+        }
+    }
+
+    test('accepts a certificate naming the target while dialing loopback, and sends it as SNI', async () => {
+        const { result, seenSni, seenOpcodes } = await runUpgrade('localhost');
+        expect(result).toBe(true);
+        expect(seenOpcodes).toEqual([11, 12]);
+        expect(seenSni).toContain('localhost');
+    });
+
+    test('rejects when the target does not match, even though the dialed IP is in the SAN', async () => {
+        await expect(runUpgrade('wrong.example')).rejects.toThrow();
     });
 });

@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `sslTargetHost` (object option and `?sslTargetHost=` connection-string key,
+  aliases `ssl_target_host`/`tlsTargetHost`/`tls_target_host`): the host name
+  presented for TLS SNI and matched against the server certificate instead
+  of the dialed `host`, so `sslmode=verify-full` works through a loopback SSH
+  tunnel or another forwarder whose address the certificate does not name.
+  TCP dialing still uses `host`; unset, the dialed host is used as before.
+  Mirrors the .NET (1.14.0) and Rust drivers' `SslTargetHost`.
 - `sendClientOsUser` (object option and `?sendClientOsUser=` connection-string
   key, default `false`). When on, the driver sends the same startup statement the
   vendor ODBC driver and the C# driver send, which is what fills

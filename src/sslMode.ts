@@ -94,6 +94,27 @@ export function sslModeToSecurityLevel(mode: string): SecurityLevelValue {
     }
 }
 
+/**
+ * The name TLS presents (SNI) and, for `verify-full`, matches against the
+ * server certificate: the configured `sslTargetHost` when given, else the
+ * dialed host. The target only changes TLS naming — the TCP connection
+ * always dials `host` — which is what makes `verify-full` work through a
+ * loopback SSH tunnel or another forwarder whose address the certificate
+ * does not name.
+ */
+export function resolveTlsServerName(host: string, sslTargetHost?: string): string {
+    const target = sslTargetHost?.trim() ?? '';
+    if (!target) {
+        return host;
+    }
+    if (/\s/.test(target)) {
+        throw new RangeError(
+            `Invalid sslTargetHost "${sslTargetHost}". Expected a host name or IP address without whitespace.`
+        );
+    }
+    return target;
+}
+
 /** What the TLS layer should do after the server agrees to upgrade. */
 export interface TlsPolicy {
     /** Validate the certificate chain (Node's `rejectUnauthorized`). */
