@@ -74,10 +74,7 @@ export function decodeLatin9(buf: Buffer, start: number, end: number): string {
 export type CharVarcharEncoding = 'latin1' | 'latin9' | 'utf8';
 
 /** Parse and validate a `charVarcharEncoding` option. */
-export function normalizeCharVarcharEncoding(
-    value: unknown,
-    source = 'charVarcharEncoding'
-): CharVarcharEncoding {
+export function normalizeCharVarcharEncoding(value: unknown, source = 'charVarcharEncoding'): CharVarcharEncoding {
     const normalized = String(value).trim().toLowerCase().replace(/[-_]/g, '');
     switch (normalized) {
         case 'latin1':
@@ -90,16 +87,12 @@ export function normalizeCharVarcharEncoding(
         case 'utf':
             return 'utf8';
         default:
-            throw new RangeError(
-                `${source} must be latin1, latin9 or utf8 (got ${JSON.stringify(value)})`
-            );
+            throw new RangeError(`${source} must be latin1, latin9 or utf8 (got ${JSON.stringify(value)})`);
     }
 }
 
 /** Decoder for the selected DBOS CHAR/VARCHAR charset. */
-export function charVarcharDecoder(
-    encoding: CharVarcharEncoding
-): (buf: Buffer, start: number, end: number) => string {
+export function charVarcharDecoder(encoding: CharVarcharEncoding): (buf: Buffer, start: number, end: number) => string {
     switch (encoding) {
         case 'latin9':
             return decodeLatin9;

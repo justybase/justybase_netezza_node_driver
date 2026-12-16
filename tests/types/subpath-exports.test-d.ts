@@ -47,6 +47,7 @@ import {
     NzDatabaseError,
     createNzDatabaseError,
     parseBackendErrorFields,
+    ExternalTableRefusedException,
     NzTimeoutError,
     isNzTimeoutError,
     NzProtocolError,
@@ -180,6 +181,10 @@ function errorsSubpath(): void {
 
     const protocol: NzProtocolError = new NzProtocolError('desync');
     void protocol;
+
+    const refused: ExternalTableRefusedException = new ExternalTableRefusedException('test');
+    const refusedCode: string | undefined = refused.code;
+    void refusedCode;
 
     // @ts-expect-error - NzTimeoutError is not a NzDatabaseError
     const wrong: NzDatabaseError = timeout;

@@ -5,9 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.0.0] - 2026-12-16
+
+### Security
+- External-table transfers are gated on the SQL statement the client actually
+  sent. A server-requested `l` (load), `u`/`U` (unload) or `e` (diagnostic log)
+  message is accepted only for a fully parseable statement naming `EXTERNAL`
+  with `REMOTESOURCE` and a literal path (`CREATE EXTERNAL TABLE '...'`,
+  `FROM EXTERNAL '...'` or `DATAOBJECT('...')`) that matches the server-named
+  path in the declared direction. Unterminated constructs fail closed, and
+  transfer messages arriving while draining an internal/previous response are
+  refused. A refusal raises `ExternalTableRefusedException` (SQLState `08006`)
+  and faults/closes the connection so it cannot be reused; reconnect is
+  required. `externalTableTransfers=false` disables every transfer with no
+  bypass.
+- Ordinary external-table load/unload files require `localDataDir` and must
+  resolve inside it. The target and ancestor directories below the root are
+  checked for symbolic links/reparse points (the root itself is not probed).
+  Windows device paths (`\\.\`, `\\?\`, `//./`, `//?/`) are refused except a
+  simple Windows named pipe (`\\.\pipe\NAME`, no separators, colon or `..`),
+  which is passed through without probing. Registered virtual import streams
+  and named pipes still need a matching SQL literal.
+- External-table logs are always written inside `localDataDir`, never at the
+  server-supplied directory. Log type must be `1`/`2`/`3`
+  (`.nzlog`/`.nzbad`/`.nzstats`), the name must be a simple file name (no
+  separators, colon, NUL or `..`), a `LOGDIR` declared in SQL must match the
+  server directory when present, and existing logs are preserved with `.2`/`.3`
+  suffixes.
 
 ### Added
+- `localDataDir` and `externalTableTransfers` connection options (object and
+  `?localDataDir=` / `?externalTableTransfers=` connection-string keys).
+  `externalTableTransfers` defaults to `true`. `externalTableDirectory` is a
+  deprecated alias for `localDataDir`; `externalTableLogDirectory` is ignored
+  because logs always stay inside `localDataDir`.
+- `ExternalTableRefusedException` (extends `NzDatabaseError`, SQLState
+  `08006`), exported from the package root and the `./errors` subpath.
 - `sslTargetHost` (object option and `?sslTargetHost=` connection-string key,
   aliases `ssl_target_host`/`tlsTargetHost`/`tls_target_host`): the host name
   presented for TLS SNI and matched against the server certificate instead
@@ -44,22 +77,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{ ok, latencyMs, error }` instead of throwing. A failed probe discards that
   connection so the next checkout cannot receive it.
 - `PoolHealthCheckResult` is exported from the package root.
-- `externalTableDirectory` and `externalTableLogDirectory` sandbox the paths
-  the server names for external-table import/export and diagnostics. This flow
-  is server-driven, so without a sandbox a compromised or misconfigured
-  appliance could make the driver read or overwrite any file on the client.
-  A path that escapes the configured directory now fails the command instead
-  of being opened. Leaving both unset keeps the previous behaviour.
+
+### Changed
+- **Breaking:** applications using ordinary external-table SQL must configure
+  `localDataDir` and name the file path as a literal in the sent statement; the
+  server-named path must match it in the declared direction. Log transfers need
+  a valid log type/name and `localDataDir`. Refusals fault the connection
+  instead of leaving it usable. Virtual import streams (with a matching SQL
+  literal) and Windows named pipes keep working without `localDataDir`. Set
+  `externalTableTransfers=false` when the application does not use external
+  tables.
 
 ### Tests
+- `tests/ExternalTableSql.unit.test.js` covers the statement classifier:
+  parseability, literals/comments/quoted identifiers, direction matching,
+  `DATAOBJECT`, `LOGDIR`, path normalization and platform case rules.
+- `tests/ExternalTableSandbox.unit.test.js` covers device-path classification,
+  Windows named-pipe rules, `localDataDir` confinement, sibling/drive escapes,
+  symlinked ancestors and root links.
+- `tests/ExternalTransferSecurity.unit.test.js` covers the kill switch,
+  SQL/path/direction refusals before payload reads, log confinement/suffixes,
+  option validation, connection-string parsing and drain refusal.
+- `tests/ExternalTransferFakeServer.unit.test.js` drives a loopback server with
+  the captured handshake: transfers during bootstrap and ordinary queries,
+  mismatched paths and the kill switch throw `ExternalTableRefusedException`
+  (`08006`), close the socket and cannot be reused, while a matching load
+  streams the declared file and keeps the session usable.
+- `tests/ExternalTableHandler.unit.test.js` runs the handler with explicit
+  per-statement contexts.
+- `tests/ExternalTableTests.test.js` (live) covers nested native and
+  forward-slash paths below `localDataDir` and the live kill switch refusing a
+  transfer while faulting the connection.
 - `tests/NzPoolHelpers.unit.test.js` covers `transaction()` commit/rollback
   paths, a failed rollback and `healthCheck()` success, failure, pool-ended and
   recovery paths.
-- `tests/ExternalTableSandbox.unit.test.js` covers the sandbox: nested paths
-  pass, `..` escapes, sibling-prefix directories, absolute paths outside the
-  root and Windows drive paths are rejected, and an unset sandbox keeps the
-  previous behaviour.
-- `tests/NzPoolTests.smoke.test.js` verifies both helpers against a live
+- `tests/NzPoolTests.smoke.test.js` verifies both pool helpers against a live
   appliance: commit persists, callback/SQL errors leave no rows behind, the
   session stays reusable, `max: 1` serializes transactions, and a probe
   survives a killed idle connection.
@@ -572,6 +624,7 @@ const str = reader.getString(0); // Recommended
 - Supports CommonJS module format
 - Includes debug logging support via `debug` package
 
+[5.0.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v4.0.1...v5.0.0
 [4.0.1]: https://github.com/justybase/justybase_netezza_node_driver/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.5.0...v4.0.0
 [3.5.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.4.4...v3.5.0

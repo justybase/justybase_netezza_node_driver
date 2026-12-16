@@ -1,7 +1,25 @@
 const { Readable, Writable } = require('stream');
 
 const { ExternalTableHandler } = require('../dist/cjs/external/ExternalTableHandler');
+const { ExternalTableContext } = require('../dist/cjs/external/ExternalTableContext');
 const { ExtabSock } = require('../dist/cjs/protocol/constants');
+
+function importContext(filename) {
+    const escaped = filename.replace(/'/g, "''");
+    return ExternalTableContext.forStatement(
+        {},
+        `INSERT INTO T SELECT * FROM EXTERNAL '${escaped}' USING (REMOTESOURCE 'jdbc')`
+    );
+}
+
+function exportHandler(io) {
+    const handler = new ExternalTableHandler(
+        io,
+        ExternalTableContext.forStatement({}, "CREATE EXTERNAL TABLE 'unused' USING (REMOTESOURCE 'jdbc')")
+    );
+    handler._unloadRequestSeen = true;
+    return handler;
+}
 
 function int32(value) {
     const buffer = Buffer.alloc(4);
@@ -73,7 +91,7 @@ describe('ExternalTableHandler virtual imports', () => {
         stream.byteLength = first.length + second.length;
         const io = createIo(filename, stream);
 
-        await new ExternalTableHandler(io).handleImport();
+        await new ExternalTableHandler(io, importContext(filename)).handleImport();
 
         expect(io.writes[0]).toEqual(Buffer.from([0, 0, 0, 1]));
         expect(io.writes.slice(1)).toEqual([
@@ -113,7 +131,7 @@ describe('ExternalTableHandler virtual imports', () => {
             },
         });
 
-        await new ExternalTableHandler(io).handleImport();
+        await new ExternalTableHandler(io, importContext(filename)).handleImport();
 
         expect(maxInFlight).toBe(1);
         expect(io.writes.at(-1)).toEqual(Buffer.from([0, 0, 0, ExtabSock.DONE]));
@@ -128,7 +146,9 @@ describe('ExternalTableHandler virtual imports', () => {
         });
         const io = createIo(filename, stream);
 
-        await expect(new ExternalTableHandler(io).handleImport()).rejects.toThrow('virtual stream failed');
+        await expect(new ExternalTableHandler(io, importContext(filename)).handleImport()).rejects.toThrow(
+            'virtual stream failed'
+        );
 
         expect(io.writes[0]).toEqual(Buffer.from([0, 0, 0, 1]));
         expect(io.writes[1]).toEqual(Buffer.from([0, 0, 0, ExtabSock.ERROR]));
@@ -138,9 +158,12 @@ describe('ExternalTableHandler virtual imports', () => {
     });
 
     test('rejects a negative import buffer size before opening the source', async () => {
-        const io = createIo('virtual://invalid-buffer-size', Readable.from([]), { bufSize: -1 });
+        const filename = 'virtual://invalid-buffer-size';
+        const io = createIo(filename, Readable.from([]), { bufSize: -1 });
 
-        await expect(new ExternalTableHandler(io).handleImport()).rejects.toThrow(/externalTableImportBufferSize/);
+        await expect(
+            new ExternalTableHandler(io, importContext(filename)).handleImport()
+        ).rejects.toThrow(/externalTableImportBufferSize/);
         expect(io.writes).toEqual([Buffer.from([0, 0, 0, 1])]);
     });
 
@@ -152,7 +175,7 @@ describe('ExternalTableHandler virtual imports', () => {
         ]);
         const io = createIo('unused', Readable.from([]), { input });
 
-        await expect(new ExternalTableHandler(io).handleExportData()).rejects.toThrow(/externalTableExportDataChunk/);
+        await expect(exportHandler(io).handleExportData()).rejects.toThrow(/externalTableExportDataChunk/);
     });
 
     test('rejects a negative external-table error message length', async () => {
@@ -163,7 +186,7 @@ describe('ExternalTableHandler virtual imports', () => {
         ]);
         const io = createIo('unused', Readable.from([]), { input });
 
-        await expect(new ExternalTableHandler(io).handleExportData()).rejects.toThrow(/externalTableErrorMessage/);
+        await expect(exportHandler(io).handleExportData()).rejects.toThrow(/externalTableErrorMessage/);
     });
 
     test('waits for Writable drain before reading the next export chunk', async () => {
@@ -196,7 +219,7 @@ describe('ExternalTableHandler virtual imports', () => {
             return readBytes(length);
         };
 
-        await new ExternalTableHandler(io).handleExportData();
+        await exportHandler(io).handleExportData();
 
         expect(output).toEqual([payload]);
         expect(sink.writableFinished).toBe(true);
@@ -219,7 +242,7 @@ describe('ExternalTableHandler virtual imports', () => {
         });
         const io = createIo('unused', Readable.from([]), { input, exportStream: sink });
 
-        await expect(new ExternalTableHandler(io).handleExportData()).rejects.toThrow('disk write failed');
+        await expect(exportHandler(io).handleExportData()).rejects.toThrow('disk write failed');
     });
 
 });

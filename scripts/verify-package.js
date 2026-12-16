@@ -53,7 +53,12 @@ const SUBPATHS = {
     './pool': ['NzPool'],
     './metadata': ['NzMetadata', 'buildTableDdl', 'quoteIdentifier'],
     './types': ['NzDate', 'NzTimestamp', 'NzTime'],
-    './errors': ['NzDatabaseError', 'NzTimeoutError', 'NzProtocolError'],
+    './errors': [
+        'NzDatabaseError',
+        'ExternalTableRefusedException',
+        'NzTimeoutError',
+        'NzProtocolError',
+    ],
 };
 
 const FORBIDDEN = [/^src\//, /^tests\//, /^tools\//, /^benchmarks\//, /^examples\//, /^\.github\//];

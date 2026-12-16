@@ -6,5 +6,6 @@
  */
 
 export { NzDatabaseError, createNzDatabaseError, parseBackendErrorFields } from './errors/NzDatabaseError';
+export { ExternalTableRefusedException } from './errors/ExternalTableRefusedException';
 export { NzTimeoutError, isNzTimeoutError } from './errors/NzTimeoutError';
 export { NzProtocolError } from './protocol/ProtocolLength';

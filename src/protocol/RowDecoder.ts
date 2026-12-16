@@ -16,12 +16,7 @@ import type { CachedRowDescription, ColumnInfo } from './messages';
 import { NzProtocolError } from './ProtocolLength';
 import { NzType } from './constants';
 import * as TypeConversions from '../types/TypeConversions';
-import {
-    charVarcharDecoder,
-    decodeLatin1,
-    decodeUtf8,
-    type CharVarcharEncoding,
-} from '../utils/textDecode';
+import { charVarcharDecoder, decodeLatin1, decodeUtf8, type CharVarcharEncoding } from '../utils/textDecode';
 import { ValueCache } from '../utils/ValueCache';
 import type { Diagnostics } from '../diagnostics';
 
@@ -571,8 +566,7 @@ export class RowDecoder {
                 case NzType.NzTypeChar:
                     // Fixed-width CHAR keeps the server's blank padding: the
                     // padding is part of the value, matching Python and Java.
-                    parsers[i] = (buf: Buffer, off: number) =>
-                        this._charVarcharDecoder(buf, off, off + fldLen);
+                    parsers[i] = (buf: Buffer, off: number) => this._charVarcharDecoder(buf, off, off + fldLen);
                     break;
                 case NzType.NzTypeNChar:
                 case NzType.NzTypeNVarChar:

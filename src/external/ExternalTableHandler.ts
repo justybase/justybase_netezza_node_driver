@@ -4,7 +4,9 @@ import * as path from 'node:path';
 import type { Readable } from 'node:stream';
 import { ExtabSock } from '../protocol/constants';
 import { PGUtil } from '../utils/PGUtil';
-import { validateProtocolLength } from '../protocol/ProtocolLength';
+import { validateProtocolLength, validateProtocolLengthAfterOverhead } from '../protocol/ProtocolLength';
+import { ExternalTableContext } from './ExternalTableContext';
+import { ExternalTableRefusedException } from '../errors/ExternalTableRefusedException';
 import createDebug from 'debug';
 
 const debug = createDebug('nz:external');
@@ -24,46 +26,220 @@ export interface ExternalTableIO {
     getImportStream(id: string): Readable;
 }
 
+export function isDevicePath(filePath: string | null | undefined): boolean {
+    return (
+        typeof filePath === 'string' &&
+        (filePath.startsWith('\\\\.\\') ||
+            filePath.startsWith('\\\\?\\') ||
+            filePath.startsWith('//./') ||
+            filePath.startsWith('//?/'))
+    );
+}
+
+/**
+ * A named pipe is the one device path an external load/unload may use. It is
+ * accepted only on Windows and only with a single, simple pipe name: no
+ * separators, no drive/stream colon and no ".." that another platform could
+ * step through.
+ */
+export function isNamedPipePath(filePath: string | null | undefined): boolean {
+    if (process.platform !== 'win32' || typeof filePath !== 'string') return false;
+    const prefix = '\\\\.\\';
+    if (filePath.length <= prefix.length || filePath.slice(0, prefix.length).toLowerCase() !== prefix) {
+        return false;
+    }
+    const rest = filePath.slice(prefix.length);
+    const separator = rest.search(/[\\/]/);
+    if (separator <= 0) return false;
+    if (rest.slice(0, separator).toLowerCase() !== 'pipe') return false;
+    const name = rest.slice(separator + 1);
+    if (!name || name.includes('..') || name.includes('\0')) return false;
+    for (let i = 0; i < name.length; i++) {
+        const ch = name[i];
+        if (ch === '\\' || ch === '/' || ch === ':') return false;
+    }
+    return true;
+}
+
+export function isLinkOrReparsePoint(target: string | null | undefined): boolean {
+    if (typeof target !== 'string' || target.length === 0) return true;
+    if (isNamedPipePath(target)) return false;
+    if (isDevicePath(target)) return true;
+    try {
+        const stats = fs.lstatSync(target);
+        return stats.isSymbolicLink();
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+        // Fail closed: an uninspectable path is treated as unsafe.
+        return true;
+    }
+}
+
+function normalizedForCompare(value: string): string {
+    const resolved = path.resolve(value);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function samePath(left: string, right: string): boolean {
+    return normalizedForCompare(left) === normalizedForCompare(right);
+}
+
+function isWithinRoot(fullPath: string, root: string): boolean {
+    const full = normalizedForCompare(fullPath);
+    const base = normalizedForCompare(root);
+    if (full === base) return true;
+    const prefix = base.endsWith(path.sep) ? base : base + path.sep;
+    return full.startsWith(prefix);
+}
+
+/**
+ * Checks directories between the target and the localDataDir root. The
+ * configured root itself is the operator's responsibility and is not probed;
+ * checking it would also reject a root that is itself a mount or link
+ * provided by the deployment.
+ */
+export function ensureNoLinkedAncestor(fullPath: string, root: string): void {
+    if (samePath(fullPath, root)) return;
+    let directory = path.dirname(fullPath);
+    for (let depth = 0; depth < 256 && directory && directory.length > 0; depth++) {
+        if (samePath(directory, root)) return;
+        if (isLinkOrReparsePoint(directory)) {
+            throw new ExternalTableRefusedException(
+                `external-table path contains a symbolic link or reparse point: '${directory}'`
+            );
+        }
+        const parent = path.dirname(directory);
+        if (parent === directory) return;
+        directory = parent;
+    }
+}
+
+/**
+ * Resolves an external-table path. Named pipes on Windows are handed through
+ * untouched (probing them would consume the pipe instance). Every other path
+ * needs localDataDir and must resolve inside it.
+ */
+export function resolveLocalPath(localDataDir: string | undefined, fileName: string): string {
+    if (fileName === null || fileName === undefined || fileName.length === 0) {
+        throw new ExternalTableRefusedException('the server supplied an empty external-table file path');
+    }
+    if (isNamedPipePath(fileName)) return fileName;
+    if (isDevicePath(fileName)) {
+        throw new ExternalTableRefusedException(
+            `external-table file '${fileName}': device paths are not allowed. ` +
+                'Only a Windows named pipe (\\\\.\\pipe\\NAME) is accepted'
+        );
+    }
+    if (localDataDir === undefined || localDataDir.trim() === '') {
+        throw new ExternalTableRefusedException(
+            `external-table file '${fileName}': localDataDir is not configured. ` +
+                'Set localDataDir to the directory external-table files may use'
+        );
+    }
+    let root: string;
+    let full: string;
+    try {
+        root = path.resolve(localDataDir);
+        full = path.resolve(fileName);
+    } catch {
+        throw new ExternalTableRefusedException(`external-table file '${fileName}': invalid local path`);
+    }
+    if (!isWithinRoot(full, root)) {
+        throw new ExternalTableRefusedException(
+            `external-table file '${fileName}' is outside the configured localDataDir '${localDataDir}'`
+        );
+    }
+    ensureNoLinkedAncestor(full, root);
+    return full;
+}
+
+export function ensureNotLink(filePath: string): void {
+    if (isNamedPipePath(filePath)) return;
+    if (isLinkOrReparsePoint(filePath)) {
+        throw new ExternalTableRefusedException(
+            `external-table file '${filePath}' is a symbolic link or reparse point`
+        );
+    }
+}
+
+export function resolveLocalFile(localDataDir: string | undefined, fileName: string): string {
+    const resolved = resolveLocalPath(localDataDir, fileName);
+    ensureNotLink(resolved);
+    return resolved;
+}
+
+function validateLogFileName(fileName: string): void {
+    if (
+        typeof fileName !== 'string' ||
+        fileName.trim() === '' ||
+        fileName === '.' ||
+        fileName === '..' ||
+        fileName.includes('..') ||
+        fileName.includes('\\') ||
+        fileName.includes('/') ||
+        fileName.includes(':') ||
+        fileName.includes('\0')
+    ) {
+        throw new ExternalTableRefusedException('the server supplied an invalid external-table log file name');
+    }
+}
+
 export class ExternalTableHandler {
-    /** Sandbox for server-named import/export files; undefined keeps legacy behaviour. */
-    private readonly _exportDirectory: string | undefined;
-    /** Sandbox for diagnostic log files; undefined keeps legacy behaviour. */
-    private readonly _logDirectory: string | undefined;
+    private _unloadRequestSeen = false;
 
     constructor(
         private readonly _io: ExternalTableIO,
-        sandbox: { exportDirectory?: string; logDirectory?: string } = {}
-    ) {
-        this._exportDirectory = sandbox.exportDirectory;
-        this._logDirectory = sandbox.logDirectory;
-    }
+        private readonly _context: ExternalTableContext = ExternalTableContext.denyAll()
+    ) {}
 
-    /**
-     * Rejects a path the server asked us to read or write when it escapes the
-     * configured sandbox.
-     *
-     * The external-table flow is driven by the server: it names the file in the
-     * Import/Export Start message, and the driver opens it on the client's disk.
-     * Without a sandbox, a compromised or misconfigured appliance could make the
-     * driver write over an arbitrary path or read an arbitrary local file.
-     * When no sandbox is configured the historical behaviour is kept, so
-     * existing deployments do not break silently.
-     */
-    private _assertWithinSandbox(target: string, optionName: string, sandbox: string | undefined): void {
-        if (!sandbox) return;
-        const root = path.resolve(sandbox);
-        const resolved = path.resolve(target);
-        const relative = path.relative(root, resolved);
-        const escapes = relative === '' ? false : relative.startsWith('..') || path.isAbsolute(relative);
-        if (escapes) {
-            throw new Error(
-                `External table ${optionName} path escapes the configured sandbox: ${resolved} is not inside ${root}. ` +
-                    `Configure ${optionName} to allow it.`
-            );
+    private _assertPermitted(): void {
+        if (!this._context.permitsTransfers()) {
+            throw this._context.refuse(this._context.describeRefusal());
         }
     }
 
-    async saveLog(logDir: string, filename: string, logType: number): Promise<void> {
+    private async _readCString(): Promise<string> {
+        const bytes: number[] = [];
+        while (true) {
+            const byte = (await this._io.readBytes(1))[0];
+            if (byte === 0) break;
+            bytes.push(byte);
+        }
+        return Buffer.from(bytes).toString('utf8');
+    }
+
+    private async _drainLogPayload(): Promise<void> {
+        while (true) {
+            const len = validateProtocolLength(PGUtil.readInt32(await this._io.readBytes(4)), 'externalTableLogChunk');
+            if (len === 0) return;
+            await this._io.readBytes(len);
+        }
+    }
+
+    async handleLogMessage(): Promise<void> {
+        this._assertPermitted();
+        await this._io.readBytes(4); // shared backend header
+
+        const len = PGUtil.readInt32(await this._io.readBytes(4));
+        const logDirectoryLength = validateProtocolLengthAfterOverhead(
+            len,
+            1,
+            'fileTransfer.logDirectoryLength',
+            'fileTransfer.logDirectoryPayloadLength'
+        );
+        const logDirectory = (await this._io.readBytes(logDirectoryLength)).toString('utf8');
+        await this._io.readBytes(1); // NUL terminator
+
+        const filename = await this._readCString();
+        const logType = PGUtil.readInt32(await this._io.readBytes(4));
+
+        this._context.requireLogDirectory(logDirectory);
+        await this.saveLog(filename, logType);
+    }
+
+    async saveLog(filename: string, logType: number): Promise<void> {
+        this._assertPermitted();
         let extension: string;
         if (logType === 1) {
             extension = '.nzlog';
@@ -72,16 +248,46 @@ export class ExternalTableHandler {
         } else if (logType === 3) {
             extension = '.nzstats';
         } else {
-            extension = '.log';
+            throw this._context.refuse(`unknown external-table log type ${logType}`);
+        }
+        validateLogFileName(filename);
+
+        const localDataDir = this._context.localDataDir;
+        if (localDataDir === undefined || localDataDir.trim() === '') {
+            throw this._context.refuse('localDataDir is not configured');
         }
 
-        const fullPath = path.join(logDir, filename + extension);
-        this._assertWithinSandbox(fullPath, 'externalTableLogDirectory', this._logDirectory);
-        debug('Saving external table log to:', fullPath);
+        const base = resolveLocalPath(localDataDir, path.join(path.resolve(localDataDir), filename + extension));
+        let candidate = base;
+        let suffix = 2;
+        let fd: number | null = null;
+        for (let attempt = 0; attempt < 10_000; attempt++) {
+            ensureNotLink(candidate);
+            try {
+                fd = fs.openSync(candidate, 'wx');
+                break;
+            } catch (err) {
+                if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+                    candidate = `${base}.${suffix++}`;
+                    continue;
+                }
+                debug('Error opening external table log:', err);
+                await this._drainLogPayload();
+                return;
+            }
+        }
+        if (fd === null) {
+            debug('Too many existing external table log files for:', base);
+            await this._drainLogPayload();
+            return;
+        }
+        if (candidate !== base) {
+            debug('External table log exists; writing to:', candidate);
+        }
+        debug('Saving external table log to:', candidate);
 
-        const writeStream = fs.createWriteStream(fullPath, { encoding: 'utf8' });
+        const writeStream = fs.createWriteStream(candidate, { fd, encoding: 'utf8', autoClose: true });
         let hasError = false;
-
         writeStream.on('error', (err) => {
             hasError = true;
             debug('Error writing external table log:', err);
@@ -95,16 +301,31 @@ export class ExternalTableHandler {
 
                 const data = await this._io.readBytes(len);
                 if (!hasError) {
-                    writeStream.write(data);
+                    try {
+                        writeStream.write(data);
+                    } catch (err) {
+                        hasError = true;
+                        debug('Error writing external table log:', err);
+                    }
                 }
             }
 
-            await new Promise<void>((resolve, reject) => {
-                writeStream.end(() => {
-                    debug('External table log saved successfully:', fullPath);
+            if (hasError || writeStream.destroyed) {
+                writeStream.destroy();
+                return;
+            }
+            await new Promise<void>((resolve) => {
+                let settled = false;
+                const done = () => {
+                    if (settled) return;
+                    settled = true;
                     resolve();
+                };
+                writeStream.once('error', (err) => {
+                    debug('Error finishing external table log:', err);
+                    done();
                 });
-                writeStream.on('error', reject);
+                writeStream.end(done);
             });
         } catch (err) {
             writeStream.destroy();
@@ -114,6 +335,7 @@ export class ExternalTableHandler {
     }
 
     async handleExportStart(): Promise<void> {
+        this._assertPermitted();
         await this._io.readBytes(4);
         await this._io.readBytes(10);
         await this._io.readBytes(16);
@@ -122,23 +344,32 @@ export class ExternalTableHandler {
             'externalTableExportFilename',
             { allowZero: false }
         );
-        const filenameBuf = await this._io.readBytes(len);
-        const filename = filenameBuf.toString('utf8');
-        this._assertWithinSandbox(filename, 'externalTableExportDirectory', this._exportDirectory);
-        debug('ExternalTable Export Start. File:', filename);
+        const filename = (await this._io.readBytes(len)).toString('utf8');
+        this._context.requireUnloadPath(filename);
+        if (this._io.hasImportStream(filename)) {
+            throw this._context.refuse(`a virtual import stream cannot be used as an export target: '${filename}'`);
+        }
+        const resolved = resolveLocalFile(this._context.localDataDir, filename);
+        const pipe = isNamedPipePath(resolved);
+        debug('ExternalTable Export Start. File:', resolved);
 
+        this._unloadRequestSeen = false;
         try {
-            const exportStream = fs.createWriteStream(filename);
+            const fd = fs.openSync(resolved, 'w');
+            const exportStream = fs.createWriteStream(resolved, { fd, autoClose: true });
             this._io.setExportStream(exportStream);
-            exportStream.on('error', (err) => {
+            exportStream.on('error', (err: Error) => {
                 exportStream.destroy();
                 this._io.setExportStream(null);
                 debug('Export Stream Error:', err);
             });
             const buf = Buffer.alloc(4);
             await this._io.write(buf);
+            this._unloadRequestSeen = true;
+            if (pipe) debug('Exporting to named pipe:', resolved);
         } catch (e) {
             debug('Error opening export file:', e);
+            this._unloadRequestSeen = false;
             const buf = Buffer.alloc(4);
             PGUtil.writeInt32(buf, 1, 0);
             await this._io.write(buf);
@@ -173,6 +404,10 @@ export class ExternalTableHandler {
     }
 
     async handleExportData(): Promise<void> {
+        this._assertPermitted();
+        if (!this._unloadRequestSeen) {
+            throw this._context.refuse('an unload data block arrived without a matching unload request');
+        }
         debug('Handle Export Data: Skipping 8 bytes...');
         const skip1 = await this._io.readBytes(4);
         debug('Skipped 4:', skip1.toString('hex'));
@@ -180,11 +415,15 @@ export class ExternalTableHandler {
         debug('Skipped 4 (2):', skip2.toString('hex'));
 
         const exportStream = this._io.getExportStream();
-        await this._consumeData(exportStream);
-        if (exportStream && !exportStream.closed) {
-            exportStream.destroy();
+        try {
+            await this._consumeData(exportStream);
+        } finally {
+            this._unloadRequestSeen = false;
+            if (exportStream && !exportStream.closed) {
+                exportStream.destroy();
+            }
+            this._io.setExportStream(null);
         }
-        this._io.setExportStream(null);
     }
 
     private async _consumeData(writeStream: fs.WriteStream | null): Promise<void> {
@@ -229,18 +468,20 @@ export class ExternalTableHandler {
     }
 
     async handleImport(): Promise<void> {
+        this._assertPermitted();
         await this._io.readBytes(8);
 
-        const filenameBuf: number[] = [];
-        let b = (await this._io.readBytes(1))[0];
-        filenameBuf.push(b);
-        while (b !== 0) {
-            b = (await this._io.readBytes(1))[0];
-            if (b !== 0) filenameBuf.push(b);
-        }
-        const filename = Buffer.from(filenameBuf).toString('utf8');
-        this._assertWithinSandbox(filename, 'externalTableImportDirectory', this._exportDirectory);
+        const filename = await this._readCString();
+        this._context.requireLoadPath(filename);
         debug('ExternalTable Import Start. File:', filename);
+
+        const virtualStream = this._io.hasImportStream(filename);
+        let resolved: string | null = null;
+        let pipe = false;
+        if (!virtualStream) {
+            resolved = resolveLocalFile(this._context.localDataDir, filename);
+            pipe = isNamedPipePath(resolved);
+        }
 
         const hostVersion = PGUtil.readInt32(await this._io.readBytes(4));
         debug('Host Version:', hostVersion);
@@ -257,26 +498,27 @@ export class ExternalTableHandler {
 
         debug('ExtTab Import Config:', { hostVersion, format, bufSize });
 
-        if (this._io.hasImportStream(filename)) {
-            debug('Using virtual import stream for:', filename);
-        } else if (!fs.existsSync(filename)) {
-            debug('Import file not found:', filename);
-            const errBuf = Buffer.alloc(4);
-            PGUtil.writeInt32(errBuf, ExtabSock.ERROR, 0);
-            await this._io.write(errBuf);
-            return;
-        }
-
         let totalSize = 0;
         let readStream: Readable;
 
-        if (this._io.hasImportStream(filename)) {
+        if (virtualStream) {
+            debug('Using virtual import stream for:', filename);
             readStream = this._io.getImportStream(filename);
             totalSize = (readStream as Readable & { byteLength?: number }).byteLength || 0;
+        } else if (pipe) {
+            debug('Reading from named pipe:', resolved);
+            readStream = fs.createReadStream(resolved as string, { highWaterMark: bufSize || 65536 });
         } else {
-            const fileStats = fs.statSync(filename);
+            if (!fs.existsSync(resolved as string)) {
+                debug('Import file not found:', resolved);
+                const errBuf = Buffer.alloc(4);
+                PGUtil.writeInt32(errBuf, ExtabSock.ERROR, 0);
+                await this._io.write(errBuf);
+                return;
+            }
+            const fileStats = fs.statSync(resolved as string);
             totalSize = fileStats.size;
-            readStream = fs.createReadStream(filename, { highWaterMark: bufSize || 65536 });
+            readStream = fs.createReadStream(resolved as string, { highWaterMark: bufSize || 65536 });
         }
 
         let bytesSent = 0;
@@ -328,4 +570,12 @@ export class ExternalTableHandler {
             throw err;
         }
     }
+
+    static isDevicePath = isDevicePath;
+    static isNamedPipePath = isNamedPipePath;
+    static isLinkOrReparsePoint = isLinkOrReparsePoint;
+    static resolveLocalPath = resolveLocalPath;
+    static ensureNotLink = ensureNotLink;
+    static resolveLocalFile = resolveLocalFile;
+    static ensureNoLinkedAncestor = ensureNoLinkedAncestor;
 }

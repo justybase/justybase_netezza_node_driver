@@ -7,6 +7,7 @@ import {
     type QueryResultRow,
 } from './NzConnection';
 import { NzDatabaseError } from './errors/NzDatabaseError';
+import { ExternalTableRefusedException } from './errors/ExternalTableRefusedException';
 
 const debug = require('debug')('nz:pool');
 
@@ -315,6 +316,9 @@ class NzPool extends EventEmitter {
      * lifecycle listener regardless.)
      */
     private _releaseErrorFor(error: unknown): Error | undefined {
+        if (error instanceof ExternalTableRefusedException) {
+            return error;
+        }
         if (error instanceof NzDatabaseError) return undefined;
         return error instanceof Error ? error : new Error(String(error));
     }

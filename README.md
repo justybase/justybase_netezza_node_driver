@@ -45,7 +45,7 @@ objects as the root (one module instance, no duplicated code):
 | `@justybase/netezza-driver/pool` | `NzPool`, `NzPoolConfig`, `PoolHealthCheckResult` |
 | `@justybase/netezza-driver/metadata` | `NzMetadata`, catalog interfaces, DDL builders |
 | `@justybase/netezza-driver/types` | `NzDate`, `NzTime`, `NzTimestamp`, value parsers |
-| `@justybase/netezza-driver/errors` | `NzDatabaseError`, `NzTimeoutError`, `NzProtocolError` |
+| `@justybase/netezza-driver/errors` | `NzDatabaseError`, `ExternalTableRefusedException`, `NzTimeoutError`, `NzProtocolError` |
 
 ```typescript
 import { NzPool } from '@justybase/netezza-driver/pool';
@@ -54,6 +54,20 @@ import { NzDatabaseError } from '@justybase/netezza-driver/errors';
 ```
 
 Deep imports into `dist/` are not supported; use these specifiers instead.
+
+### Upgrading from 4.x to 5.0
+
+5.0.0 is a major release because external-table transfers now follow a
+fail-closed policy:
+
+| Change | What to do |
+| --- | --- |
+| Ordinary external-table load/unload files require `localDataDir` | Set `localDataDir` (object option or `?localDataDir=` query key) to the directory the driver may read and write. |
+| Transfers are authorized only by the SQL statement actually sent | The statement must name `EXTERNAL` with `REMOTESOURCE` and a literal path (`CREATE EXTERNAL TABLE '...'`, `FROM EXTERNAL '...'` or `DATAOBJECT('...')`) matching the server-named path in the right direction. |
+| Log files are always written inside `localDataDir` | A declared `LOGDIR` must match the server directory. Log names must be simple file names and log types `1`/`2`/`3`; existing logs get `.2`/`.3` suffixes instead of being overwritten. |
+| Refusals fault the connection | Catch `ExternalTableRefusedException` (SQLState `08006`), discard the connection and reconnect. |
+| `externalTableDirectory` is a deprecated alias; `externalTableLogDirectory` is ignored | Switch to `localDataDir` and remove the old log directory option. |
+| New kill switch | Set `externalTableTransfers: false` (or `?externalTableTransfers=false`) to refuse every transfer when the application does not use external tables. |
 
 ### Upgrading from 3.x to 4.0
 
@@ -273,13 +287,14 @@ try {
 }
 ```
 
-Three error classes are exported, so callers can react to the category without
+Four error classes are exported, so callers can react to the category without
 matching message text:
 
 | Class | `code` | Meaning |
 | --- | --- | --- |
 | `NzDatabaseError` | SQLSTATE when sent | The server rejected the SQL or the login |
-| `NzProtocolError` | — | The byte stream is out of sync; the connection requires a reconnect |
+| `ExternalTableRefusedException` | `08006` | A server-requested external-table transfer failed the transfer gate; the connection is faulted and must be reconnected |
+| `NzProtocolError` | - | The byte stream is out of sync; the connection requires a reconnect |
 | `NzTimeoutError` | `NZ_TIMEOUT` | A command, connect or cancel exceeded its deadline |
 
 ```typescript
@@ -596,28 +611,59 @@ requires `>=22.0.0`.
 | `NZ_DEV_USER` | User (default `admin`) |
 | `NZ_USE_LAB_DEFAULTS` | Set to `1` to allow hardcoded lab defaults when host/password are unset |
 | `NZ_SSL_CERT_PATH` | Optional trusted cert for SSL tests |
-| `NZ_LOCAL_TMP_DIR` | Optional temp dir for external-table tests / examples |
+| `NZ_LOCAL_TMP_DIR` | Optional temp dir used as `localDataDir` for external-table tests / examples |
 
 See [`.env.example`](.env.example) for a copy-paste template.
 
 ### External table paths
 
-The appliance names the import/export file when it drives an external-table
-operation, and the driver opens that path on the client. Point the driver at a
-directory you are willing to expose:
+External-table transfers are driven by the server: it names the file in an
+import/export or log message, and the driver opens that path on the client.
+Without a gate a compromised or misconfigured appliance could make the driver
+read or overwrite any file the client user can reach.
+
+Ordinary load, unload and log transfers require `localDataDir`:
 
 ```typescript
 const connection = new NzConnection({
     // ...
-    externalTableDirectory: 'C:\\nz-extab', // import/export files
-    externalTableLogDirectory: 'C:\\nz-extab\\logs', // .nzlog/.nzbad/.nzstats
+    localDataDir: 'C:\\nz-extab', // import/export files and logs
+    externalTableTransfers: true, // set false to refuse every transfer
 });
 ```
 
-A path outside those directories fails the command instead of being opened. If
-the options are unset the previous behaviour is kept, which allows any path the
-server names — set them for any deployment where the appliance is not fully
-trusted.
+The connection string accepts `?localDataDir=` (percent-encoded path) and
+`?externalTableTransfers=false`. `externalTableDirectory` is accepted as a
+deprecated alias for `localDataDir`; `externalTableLogDirectory` is ignored.
+
+A server-requested transfer is accepted only when all of these hold:
+
+- The statement the client actually sent is fully parseable, names an
+  `EXTERNAL` table with `REMOTESOURCE`, and declares the server-named path as a
+  literal in the right direction (`CREATE EXTERNAL TABLE '...'` or
+  `DATAOBJECT('...')` for unload, `FROM EXTERNAL '...'` or `DATAOBJECT('...')`
+  for load).
+- The resolved path stays inside `localDataDir`. The target and directories
+  between it and the root must not be symbolic links or reparse points (the
+  configured root itself is not probed).
+- Windows device paths (`\\.\`, `\\?\`, `//./`, `//?/`) are refused except a
+  simple Windows named pipe (`\\.\pipe\NAME`, no separators, colon or `..`),
+  which is passed through untouched. Named pipes and registered virtual import
+  streams do not require `localDataDir` but still need a matching SQL literal.
+- Diagnostic logs accept only log types `1`/`2`/`3` (`.nzlog`/`.nzbad`/`.nzstats`)
+  and a simple file name (no separators, colon, NUL or `..`). They are written
+  inside `localDataDir`, never at the server-supplied directory; a `LOGDIR`
+  declared in SQL must match the server directory when present, and existing
+  logs are preserved with `.2`/`.3` suffixes.
+
+A refusal throws `ExternalTableRefusedException` (SQLState `08006`) and faults
+the connection so it cannot be reused; reconnect instead. Setting
+`externalTableTransfers: false` refuses every transfer (including during
+connection bootstrap and drain) with no bypass. An `externalTableLogDirectory`
+configured in existing code has no effect; keep `localDataDir` private to the
+application account, because path checks are path-based rather than
+handle-based (a local attacker swapping entries inside a writable
+`localDataDir` between validation and open is outside this model).
 
 ```bash
 # Windows (PowerShell)

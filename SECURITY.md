@@ -19,3 +19,16 @@ Include as much detail as you can:
 - Any suggested remediation
 
 We will acknowledge reports as soon as practical, assess the impact, and coordinate a fix and disclosure timeline. Please do not disclose vulnerabilities publicly until a fix is available or maintainers confirm disclosure is appropriate.
+
+## Security notes for users
+
+- Supply credentials through configuration objects or connection strings you keep private; never log or commit them.
+- Prefer `sslmode=verify-full` (with `sslTargetHost` when dialing a tunnel) so the certificate and hostname are verified.
+- `PreparedStatement`-style `$1` parameters are rendered as quoted SQL literals on the client; both the SQL template and parameter values must be trusted.
+- External-table transfers are authorized only by the SQL statement the client actually sent. The statement must be fully parseable, name `EXTERNAL` with `REMOTESOURCE`, and the server-named path must match a literal from that statement in the declared direction (`CREATE EXTERNAL TABLE '...'`, `FROM EXTERNAL '...'` or `DATAOBJECT('...')`).
+- Ordinary external-table load/unload files require `localDataDir` and must resolve inside it. The target and intermediate directories below the root are checked for symlinks/reparse points. Windows device paths (`\\.\`, `\\?\`, `//./`, `//?/`) are refused except a simple named pipe (`\\.\pipe\NAME`), which is passed through untouched along with registered virtual import streams (still requiring a matching SQL literal).
+- Diagnostic logs are always written inside `localDataDir` under a validated simple name and log type (`1`/`2`/`3` -> `.nzlog`/`.nzbad`/`.nzstats`), never at the server-supplied directory. A declared `LOGDIR` must match the server directory when present; existing logs are preserved with `.2`/`.3` suffixes.
+- Any refusal raises `ExternalTableRefusedException` (SQLState `08006`) and faults/closes the connection; reconnect instead of reusing it. `externalTableTransfers=false` refuses every transfer (including during connection bootstrap and drain) with no bypass.
+- Residual risk: path checks are path-based rather than handle-based, so a local attacker able to swap entries inside a writable `localDataDir` between validation and open (symlink TOCTOU) is outside this model. Keep `localDataDir` private to the application account.
+
+Supported releases receive security fixes in new versions; see `CHANGELOG.md` for the current version's security changes.

@@ -27,6 +27,7 @@ export type { NzPoolConfig, PoolHealthCheckResult } from './NzPool';
 export type { TimeValue } from './types/TypeConversions';
 export { NzDate, NzTime, NzTimestamp } from './types/NzDate';
 export { NzDatabaseError, createNzDatabaseError, parseBackendErrorFields } from './errors/NzDatabaseError';
+export { ExternalTableRefusedException } from './errors/ExternalTableRefusedException';
 export { NzTimeoutError, isNzTimeoutError } from './errors/NzTimeoutError';
 export { NzProtocolError } from './protocol/ProtocolLength';
 export { SecurityLevel, DEFAULT_SECURITY_LEVEL, normalizeSecurityLevel, allowsPlaintext } from './securityLevel';

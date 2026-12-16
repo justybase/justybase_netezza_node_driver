@@ -329,13 +329,23 @@ async function apiPoolReuse(connection, settings, spec) {
   };
 }
 
-async function apiExternalRoundtrip(connection, settings, spec) {
+async function apiExternalRoundtrip(_connection, settings, spec) {
   const schema = String(spec.schema || settings.schema).toUpperCase();
   const source = `${schema}.CASE_EXT_SRC`;
   const destination = `${schema}.CASE_EXT_DST`;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nz-conformance-external-'));
   const sqlDirectory = directory.replace(/\\/g, '/');
   const externalFile = `${sqlDirectory}/export.txt`;
+  const externalConnection = new NzConnection({
+    host: settings.host,
+    port: settings.port,
+    database: settings.database,
+    user: settings.user,
+    password: settings.password,
+    localDataDir: directory,
+  });
+  externalConnection.commandTimeout = settings.commandTimeout;
+  await externalConnection.connect();
   try {
     const statements = [
       `DROP TABLE ${source} IF EXISTS`,
@@ -347,8 +357,8 @@ async function apiExternalRoundtrip(connection, settings, spec) {
       `CREATE TABLE ${destination} (ID INTEGER, LABEL VARCHAR(20)) DISTRIBUTE ON (ID)`,
       `INSERT INTO ${destination} SELECT * FROM EXTERNAL '${externalFile}' USING (REMOTESOURCE 'jdbc' DELIMITER '|' LOGDIR '${sqlDirectory}')`,
     ];
-    for (const statement of statements) await connection.query(statement);
-    const result = await connection.query(
+    for (const statement of statements) await externalConnection.query(statement);
+    const result = await externalConnection.query(
       `SELECT COUNT(*)::INTEGER AS row_count, COALESCE(SUM(ID), 0)::INTEGER AS checksum FROM ${destination}`
     );
     const row = result.rows[0];
@@ -358,8 +368,9 @@ async function apiExternalRoundtrip(connection, settings, spec) {
     };
   } finally {
     for (const statement of [`DROP TABLE ${source} IF EXISTS`, `DROP TABLE ${destination} IF EXISTS`]) {
-      try { await connection.query(statement); } catch { /* ignore */ }
+      try { await externalConnection.query(statement); } catch { /* ignore */ }
     }
+    await externalConnection.close().catch(() => {});
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }

@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const { Readable } = require('stream');
 const { NzConnection } = require('../dist/cjs/NzConnection');
+const { ExternalTableRefusedException } = require('../dist/cjs/errors/ExternalTableRefusedException');
 
 const { getNzConfig } = require('./helpers/env');
 const config = (() => { try { return getNzConfig(); } catch (e) { return null; } })();
@@ -11,6 +12,8 @@ const describeNz = config ? describe : describe.skip;
 
 const TEMP_DIR = process.env.NZ_LOCAL_TMP_DIR || path.join(os.tmpdir(), 'justybase-netezza-driver');
 const TEST_FILE = path.join(TEMP_DIR, 'js_et_test.dat');
+const LOCAL_DATA_DIR = path.resolve(TEMP_DIR);
+const connectionConfig = config ? { ...config, localDataDir: LOCAL_DATA_DIR } : null;
 
 // Helper to read single value from a query
 async function readSingleValue(conn, sql) {
@@ -42,7 +45,7 @@ describeNz('NzDriver - External Tables', () => {
 
     beforeAll(async () => {
         fs.mkdirSync(TEMP_DIR, { recursive: true });
-        conn = new NzConnection(config);
+        conn = new NzConnection(connectionConfig);
         await conn.connect();
 
         if (fs.existsSync(TEST_FILE)) fs.unlinkSync(TEST_FILE);
@@ -65,7 +68,7 @@ describeNz('NzDriver - External Tables', () => {
     });
 
     test('Client type 11 fallback preserves external table export and import', async () => {
-        const fallbackConn = new NzConnection({ ...config, clientType: 11 });
+        const fallbackConn = new NzConnection({ ...connectionConfig, clientType: 11 });
         const externalPath = path.join(TEMP_DIR, 'js_et_client_type_11.dat');
 
         try {
@@ -147,6 +150,83 @@ describeNz('NzDriver - External Tables', () => {
         expect(rows[0][0]).toBe(1);
         expect(rows[0][1]).toBe('Test');
     });
+
+    test('Should export and import through nested native and forward-slash paths', async () => {
+        const nestedDir = path.join(LOCAL_DATA_DIR, 'nested native path', 'deeper');
+        fs.mkdirSync(nestedDir, { recursive: true });
+        const nativeFile = path.join(nestedDir, 'native.dat');
+        const forwardFile = path.join(nestedDir, 'forward.dat');
+        const cleanup = [nativeFile, forwardFile];
+        try {
+            await conn.createCommand("CREATE TEMP TABLE ET_NESTED_SRC AS SELECT 1 AS ID, 'one' AS VAL UNION ALL SELECT 2, 'two'")
+                .executeNonQuery();
+            await conn.createCommand("DROP TABLE ET_NESTED_DEST IF EXISTS").executeNonQuery();
+            await conn.createCommand('CREATE TEMP TABLE ET_NESTED_DEST (ID INT, VAL VARCHAR(20))').executeNonQuery();
+
+            for (const file of cleanup) {
+                if (fs.existsSync(file)) fs.unlinkSync(file);
+                const sqlFile = (process.platform === 'win32' && file === forwardFile
+                    ? file.replace(/\\/g, '/')
+                    : file).replace(/'/g, "''");
+                const logDir = LOCAL_DATA_DIR.replace(/'/g, "''");
+                await conn.createCommand(
+                    `CREATE EXTERNAL TABLE '${sqlFile}' USING (REMOTESOURCE 'jdbc' DELIMITER '|' LOGDIR '${logDir}') ` +
+                        'AS SELECT * FROM ET_NESTED_SRC'
+                ).executeNonQuery();
+                expect(fs.existsSync(file)).toBe(true);
+                expect(fs.readFileSync(file, 'utf8')).toContain('1|one');
+
+                await conn.createCommand(
+                    `INSERT INTO ET_NESTED_DEST SELECT * FROM EXTERNAL '${sqlFile}' ` +
+                        `USING (REMOTESOURCE 'jdbc' DELIMITER '|' LOGDIR '${logDir}')`
+                ).executeNonQuery();
+            }
+
+            const rows = await conn.query('SELECT ID, VAL FROM ET_NESTED_DEST ORDER BY ID, VAL');
+            expect(rows.rows).toEqual([
+                { ID: 1, VAL: 'one' },
+                { ID: 1, VAL: 'one' },
+                { ID: 2, VAL: 'two' },
+                { ID: 2, VAL: 'two' },
+            ]);
+        } finally {
+            for (const file of cleanup) {
+                if (fs.existsSync(file)) fs.unlinkSync(file);
+            }
+            fs.rmSync(path.join(LOCAL_DATA_DIR, 'nested native path'), { recursive: true, force: true });
+            await conn.createCommand('DROP TABLE ET_NESTED_DEST IF EXISTS').executeNonQuery().catch(() => {});
+        }
+    }, 60000);
+
+    test('externalTableTransfers=false refuses a live external transfer and faults the connection', async () => {
+        const disabledPath = path.join(LOCAL_DATA_DIR, 'js_et_disabled.dat');
+        if (fs.existsSync(disabledPath)) fs.unlinkSync(disabledPath);
+        const disabledConn = new NzConnection({
+            ...connectionConfig,
+            externalTableTransfers: false,
+        });
+        try {
+            await disabledConn.connect();
+            const sql =
+                `CREATE EXTERNAL TABLE '${disabledPath.replace(/'/g, "''")}' ` +
+                `USING (REMOTESOURCE 'jdbc' DELIMITER '|') AS SELECT 1 AS ID`;
+            let error;
+            try {
+                await disabledConn.createCommand(sql).executeNonQuery();
+            } catch (err) {
+                error = err;
+            }
+            expect(error).toBeInstanceOf(ExternalTableRefusedException);
+            expect(error.code).toBe('08006');
+            expect(error.message).toContain('externalTableTransfers=false');
+            expect(disabledConn.protocolFaulted).toBe(true);
+            expect(fs.existsSync(disabledPath)).toBe(false);
+            await expect(disabledConn.query('SELECT 1')).rejects.toThrow(/protocol is invalid|reconnect/i);
+        } finally {
+            await disabledConn.close().catch(() => {});
+            if (fs.existsSync(disabledPath)) fs.unlinkSync(disabledPath);
+        }
+    }, 60000);
 
     test('Should read from a registered virtual import stream', async () => {
         const virtualId = 'virtual://external-table-test';

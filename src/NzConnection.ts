@@ -18,17 +18,15 @@ import { parseConnectionString } from './connectionString';
 import { buildClientInfoStatement, detectOsUser, assertClientOsUserSupported } from './clientInfo';
 import { normalizeCharVarcharEncoding, type CharVarcharEncoding } from './utils/textDecode';
 import { ExternalTableHandler, type ExternalTableIO } from './external/ExternalTableHandler';
+import { ExternalTableContext } from './external/ExternalTableContext';
+import { ExternalTableRefusedException } from './errors/ExternalTableRefusedException';
 import { NzMetadata } from './metadata/NzMetadata';
 import { normalizeClientType } from './clientTypes';
 import { normalizeSecurityLevel, type SecurityLevelValue } from './securityLevel';
 import { resolveTlsPolicy, normalizeSslMode, sslModeToSecurityLevel, type SslModeValue } from './sslMode';
 import { createDiagnostics, type Diagnostics } from './diagnostics';
 import { NzTimeoutError, isNzTimeoutError } from './errors/NzTimeoutError';
-import {
-    NzProtocolError,
-    validateProtocolLength,
-    validateProtocolLengthAfterOverhead,
-} from './protocol/ProtocolLength';
+import { NzProtocolError, validateProtocolLength } from './protocol/ProtocolLength';
 import createDebug from 'debug';
 
 const debug = createDebug('nz:connection');
@@ -172,20 +170,31 @@ export interface NzConnectionConfig {
     valueCache?: boolean;
     /**
      * Directory the driver may read external-table import files from and write
-     * export files to. The server names these files in the Import/Export Start
-     * message, so without a sandbox a compromised or misconfigured appliance
-     * can point the driver at any path on the client's disk.
-     *
-     * Unset keeps the historical behaviour (any path the server names).
-     * A path outside this directory is rejected and the command fails.
+     * export files and diagnostic logs to. Ordinary external-table files are
+     * refused without it; a server-named path must resolve inside this
+     * directory (symlinks/reparse points below the root are refused). Windows
+     * named pipes (`\\\\.\\pipe\\NAME`) are passed through untouched.
+     */
+    localDataDir?: string;
+    /**
+     * Deprecated alias for {@link localDataDir}. Retained only so unreleased
+     * callers of the old sandbox option keep working; new code should use
+     * `localDataDir`.
      */
     externalTableDirectory?: string;
     /**
-     * Directory the driver may write `.nzlog`, `.nzbad` and `.nzstats` files
-     * to when the server sends external-table diagnostics. Unset keeps the
-     * historical behaviour.
+     * Deprecated and ignored. Log files are always written inside
+     * {@link localDataDir}; the server-supplied LOGDIR is only used for an
+     * exact-match check when the statement declares one.
      */
     externalTableLogDirectory?: string;
+    /**
+     * Kill switch for server-requested external-table transfers (`l` load,
+     * `u`/`U` unload and `e` diagnostic logs). Defaults to `true`. Setting it
+     * to `false` refuses every transfer and faults the connection; there is no
+     * bypass.
+     */
+    externalTableTransfers?: boolean;
     /**
      * Canonical `sslmode` (`disable`, `prefer`, `require`, `verify-ca`,
      * `verify-full`) retained after parsing, because `securityLevel` alone
@@ -346,7 +355,7 @@ class NzConnection extends EventEmitter {
      */
     private _activeExecution: Promise<unknown> | null = null;
     private _exportStream: WriteStream | null = null;
-    private readonly _external: ExternalTableHandler;
+    private _currentExternal: ExternalTableContext = ExternalTableContext.denyAll();
     private readonly _decoder: RowDecoder;
     private _metadata: NzMetadata | null = null;
 
@@ -376,6 +385,18 @@ class NzConnection extends EventEmitter {
         // Fail before any socket is opened: the appliance ignores the marker for
         // client types it maps to "unknown", which is this driver's default.
         assertClientOsUserSupported(this.config.sendClientOsUser, clientType);
+        if (
+            this.config.externalTableTransfers !== undefined &&
+            typeof this.config.externalTableTransfers !== 'boolean'
+        ) {
+            throw new RangeError('externalTableTransfers must be a boolean');
+        }
+        for (const optionName of ['localDataDir', 'externalTableDirectory', 'externalTableLogDirectory'] as const) {
+            const value = this.config[optionName];
+            if (value !== undefined && typeof value !== 'string') {
+                throw new RangeError(`${optionName} must be a string`);
+            }
+        }
         // `sslmode` is the higher-level spelling: when the caller used it, derive
         // the handshake level from it unless they also gave an explicit level.
         if (this.config.sslMode !== undefined) {
@@ -404,10 +425,6 @@ class NzConnection extends EventEmitter {
             diagnostics: this._diag,
             valueCacheEnabled: this.config.valueCache !== false,
             charVarcharEncoding: this.config.charVarcharEncoding,
-        });
-        this._external = new ExternalTableHandler(this._createExternalTableIO(), {
-            exportDirectory: this.config.externalTableDirectory,
-            logDirectory: this.config.externalTableLogDirectory,
         });
         if (this.config.connectionTimeout !== undefined) {
             this.connectionTimeout = validateTimeoutConfig(this.config.connectionTimeout, 'connectionTimeout');
@@ -483,6 +500,7 @@ class NzConnection extends EventEmitter {
         this._batchRowCache = null;
         this._batchRowCacheIndex = 0;
         this._activeExecution = null;
+        this._currentExternal = ExternalTableContext.denyAll();
         this._intBufStart = 0;
         this._intBufEnd = 0;
         this._decoder.reset();
@@ -1246,6 +1264,22 @@ class NzConnection extends EventEmitter {
                 type = await this._readByte();
             }
 
+            // A transfer request can never be authorized while draining an
+            // internal or previous response: there is no statement context to
+            // match it against. The payload cannot be trusted either, so the
+            // connection is faulted instead of reused.
+            if (
+                type === 'u'.charCodeAt(0) ||
+                type === 'U'.charCodeAt(0) ||
+                type === 'l'.charCodeAt(0) ||
+                type === 'e'.charCodeAt(0)
+            ) {
+                this._markProtocolFault();
+                throw new ExternalTableRefusedException(
+                    'a server-requested external-table file transfer arrived while draining an internal or previous response'
+                );
+            }
+
             if (!(await this._waitForOrphanedBytes(4, deadline))) {
                 throw this._protocolSyncError(context, `truncated orphaned header for type 0x${type.toString(16)}`);
             }
@@ -1475,7 +1509,9 @@ class NzConnection extends EventEmitter {
             } else {
                 this._restoreTransactionStateOnError(sentQuery, prevInTransaction);
             }
-            if (err instanceof NzProtocolError) this._markProtocolFault();
+            if (err instanceof NzProtocolError || err instanceof ExternalTableRefusedException) {
+                this._markProtocolFault();
+            }
             throw err;
         } finally {
             this._executing = false;
@@ -1622,7 +1658,9 @@ class NzConnection extends EventEmitter {
             } else {
                 this._restoreTransactionStateOnError(sentQuery, prevInTransaction);
             }
-            if (e instanceof NzProtocolError) this._markProtocolFault();
+            if (e instanceof NzProtocolError || e instanceof ExternalTableRefusedException) {
+                this._markProtocolFault();
+            }
             this._executing = false;
             throw e;
         }
@@ -1671,10 +1709,15 @@ class NzConnection extends EventEmitter {
         this._commandNumber++;
         if (this._commandNumber > 100000) this._commandNumber = 1;
         this._assertReadableStream().write(buildSimpleQueryPacket(query, this._commandNumber));
+        this._currentExternal = ExternalTableContext.forStatement(this.config, query);
         return query;
     }
 
     private async *_responseGenerator(command: NzCommand): AsyncGenerator<ResponseMessage> {
+        // Every response gets its own handler bound to the statement that was
+        // actually sent; per-command state such as an unload request cannot
+        // leak into another answer.
+        const external = new ExternalTableHandler(this._createExternalTableIO(), this._currentExternal);
         // Protocol faults are recorded here rather than in a `yield*` wrapper:
         // delegation adds a promise hop to every yielded row.
         try {
@@ -1706,54 +1749,36 @@ class NzConnection extends EventEmitter {
                     type = await this._readByte();
                 }
 
-                if (type === 'u'.charCodeAt(0)) {
-                    await this._external.handleExportStart();
-                    continue;
-                }
-
-                if (type === 'U'.charCodeAt(0)) {
-                    await this._external.handleExportData();
-                    continue;
-                }
-
-                if (type === 'l'.charCodeAt(0)) {
-                    await this._external.handleImport();
-                    continue;
-                }
-
                 if (type === 'x'.charCodeAt(0)) {
                     await this._skipBytes(4);
                     debug('Error operation cancel (Ext Tbl)');
                     continue;
                 }
 
-                if (type === 'e'.charCodeAt(0)) {
-                    await this._readBytes(4);
-                    const len = PGUtil.readInt32(await this._readBytes(4));
-                    const logDirLength = validateProtocolLengthAfterOverhead(
-                        len,
-                        1,
-                        'fileTransfer.logDirectoryLength',
-                        'fileTransfer.logDirectoryPayloadLength'
-                    );
-                    const logDirBuf = await this._readBytes(logDirLength);
-                    const logDir = logDirBuf.toString('utf8');
-                    await this._readBytes(1); // null terminator
-
-                    const filenameBuf: number[] = [];
-                    let b = (await this._readBytes(1))[0];
-                    filenameBuf.push(b);
-                    while (true) {
-                        b = (await this._readBytes(1))[0];
-                        if (b === 0) break;
-                        filenameBuf.push(b);
+                if (
+                    type === 'u'.charCodeAt(0) ||
+                    type === 'U'.charCodeAt(0) ||
+                    type === 'l'.charCodeAt(0) ||
+                    type === 'e'.charCodeAt(0)
+                ) {
+                    try {
+                        if (type === 'u'.charCodeAt(0)) {
+                            await external.handleExportStart();
+                        } else if (type === 'U'.charCodeAt(0)) {
+                            await external.handleExportData();
+                        } else if (type === 'l'.charCodeAt(0)) {
+                            await external.handleImport();
+                        } else {
+                            await external.handleLogMessage();
+                        }
+                    } catch (err) {
+                        // A transfer message is only half-consumed when its
+                        // handler throws (refusal, local file error, bad frame):
+                        // the rest of the server payload cannot be skipped, so
+                        // the connection is faulted and must be reconnected.
+                        this._markProtocolFault();
+                        throw err;
                     }
-                    const filename = Buffer.from(filenameBuf).toString('utf8');
-
-                    const logTypeBuf = await this._readBytes(4);
-                    const logType = PGUtil.readInt32(logTypeBuf);
-
-                    await this._external.saveLog(logDir, filename, logType);
                     continue;
                 }
 
@@ -1813,6 +1838,7 @@ class NzConnection extends EventEmitter {
 
                 if (type === BackendMessageCode.ReadyForQuery) {
                     completed = true;
+                    this._currentExternal = ExternalTableContext.denyAll();
                     this._shrinkReadBuffer();
                     this._diag.generatorYields++;
                     yield { type: 'ReadyForQuery' };
@@ -1821,6 +1847,7 @@ class NzConnection extends EventEmitter {
 
                 if (type === BackendMessageCode.ReadyForQueryAlt) {
                     completed = true;
+                    this._currentExternal = ExternalTableContext.denyAll();
                     this._shrinkReadBuffer();
                     continue;
                 }
@@ -1905,7 +1932,9 @@ class NzConnection extends EventEmitter {
                 if (len > 0) await this._readBytes(len);
             }
         } catch (err) {
-            if (err instanceof NzProtocolError) this._markProtocolFault();
+            if (err instanceof NzProtocolError || err instanceof ExternalTableRefusedException) {
+                this._markProtocolFault();
+            }
             throw err;
         }
     }

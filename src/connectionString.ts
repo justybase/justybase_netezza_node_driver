@@ -155,6 +155,18 @@ export function parseConnectionString(connectionString: string): NzConnectionCon
             case 'charvarencoding':
                 config.charVarcharEncoding = normalizeCharVarcharEncoding(value);
                 break;
+            case 'localdatadir':
+            case 'local_data_dir':
+                config.localDataDir = value;
+                break;
+            case 'externaltabledirectory':
+            case 'external_table_directory':
+                config.externalTableDirectory = value;
+                break;
+            case 'externaltabletransfers':
+            case 'external_table_transfers':
+                config.externalTableTransfers = parseBoolean(value, 'externalTableTransfers');
+                break;
             default:
                 break;
         }
