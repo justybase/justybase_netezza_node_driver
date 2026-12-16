@@ -101,12 +101,20 @@ export class ExternalTableSqlAnalysis {
         return this._unparseable;
     }
 
+    matchLoadPathIndex(serverPath: string | null | undefined): number {
+        return this._unparseable ? -1 : matchPathIndex(serverPath, this._loadPaths);
+    }
+
+    matchUnloadPathIndex(serverPath: string | null | undefined): number {
+        return this._unparseable ? -1 : matchPathIndex(serverPath, this._unloadPaths);
+    }
+
     matchesLoadPath(serverPath: string | null | undefined): boolean {
-        return !this._unparseable && matchPathIndex(serverPath, this._loadPaths) >= 0;
+        return this.matchLoadPathIndex(serverPath) >= 0;
     }
 
     matchesUnloadPath(serverPath: string | null | undefined): boolean {
-        return !this._unparseable && matchPathIndex(serverPath, this._unloadPaths) >= 0;
+        return this.matchUnloadPathIndex(serverPath) >= 0;
     }
 
     matchesPath(serverPath: string | null | undefined, direction?: ExternalTableDirection): boolean {
@@ -115,11 +123,19 @@ export class ExternalTableSqlAnalysis {
         return this.matchesLoadPath(serverPath) || this.matchesUnloadPath(serverPath);
     }
 
+    get hasDeclaredLogDirectory(): boolean {
+        return this._logDirectories.length > 0;
+    }
+
+    matchLogDirectoryIndex(serverLogDirectory: string | null | undefined): number {
+        return this._unparseable ? -1 : matchPathIndex(serverLogDirectory, this._logDirectories);
+    }
+
     matchesLogDirectory(serverLogDirectory: string | null | undefined): boolean {
-        if (this._unparseable) return false;
-        // A statement without LOGDIR accepts any server log directory: the log
-        // file is always written inside localDataDir, never at the server path.
-        return this._logDirectories.length === 0 || matchPathIndex(serverLogDirectory, this._logDirectories) >= 0;
+        // A log transfer is authorized only by a declared LOGDIR on either an
+        // import or an export construct; a statement without LOGDIR accepts
+        // no server log directory.
+        return this.matchLogDirectoryIndex(serverLogDirectory) >= 0;
     }
 }
 
@@ -252,33 +268,34 @@ function parseOptions(sql: string, tokens: readonly Token[], start: number, end:
     return options;
 }
 
-function skipExternalPreamble(tokens: readonly Token[], startCursor: number, targetIndex: number): number | null {
-    let cursor = startCursor;
-    if (cursor === targetIndex) {
-        // Identifier target (possibly qualified and/or quoted). The target is
-        // not a string literal, so it contributes no client path of its own.
-        while (cursor < tokens.length) {
-            const token = tokens[cursor];
-            if (isWord(token, 'USING')) return cursor;
-            if (isOther(token, '(')) break;
-            if (isOther(token, '.') || token.kind === TokenKind.Word) {
-                cursor++;
-                continue;
-            }
-            if (token.kind === TokenKind.Other && token.start < token.end) {
-                // Quoted identifier (the tokenizer emits an empty Other token).
-                cursor++;
-                continue;
-            }
-            return null;
-        }
-    }
+function isIdentifierPart(tokens: readonly Token[], index: number): boolean {
+    if (index >= tokens.length) return false;
+    const token = tokens[index];
+    if (token.kind === TokenKind.Word) return !isWord(token, 'USING') && !isWord(token, 'SAMEAS');
+    // Quoted identifier (the tokenizer stores it as Other with no value).
+    return token.kind === TokenKind.Other && token.value === '' && token.start < token.end;
+}
 
-    if (cursor >= tokens.length) return cursor;
-    if (isOther(tokens[cursor], '(')) {
+// Reads one identifier or a dotted identifier path (schema.table,
+// database.schema.table, quoted identifiers). Returns null when the tokens are
+// not a valid identifier path.
+function readQualifiedIdentifier(tokens: readonly Token[], index: number): number | null {
+    if (!isIdentifierPart(tokens, index)) return null;
+    let next = index + 1;
+    while (next < tokens.length && isOther(tokens[next], '.')) {
+        if (!isIdentifierPart(tokens, next + 1)) return null;
+        next += 2;
+    }
+    return next;
+}
+
+// Skips one optional parenthesized column-definition list. Returns null when
+// the list is unterminated.
+function skipOptionalColumnList(tokens: readonly Token[], cursor: number): number | null {
+    if (cursor < tokens.length && isOther(tokens[cursor], '(')) {
         const close = findMatchingParen(tokens, cursor);
         if (close < 0) return null;
-        cursor = close + 1;
+        return close + 1;
     }
     return cursor;
 }
@@ -297,16 +314,66 @@ function parseConstruct(
 ): void {
     if (targetIndex >= tokens.length) return;
 
+    // Grammar supported here:
+    //   CREATE EXTERNAL TABLE [name] 'file' [(cols)] USING (...) AS ...
+    //   CREATE EXTERNAL TABLE name [(cols) | SAMEAS table] USING (...)
+    //   ... FROM EXTERNAL [name] 'file' [(cols)] USING (...)
+    // The target and its optional shape must appear immediately (aside from
+    // whitespace/comments) before USING; arbitrary SQL text between them must
+    // not turn a malformed statement into a transfer.
     let targetPath: string | null = null;
     let cursor = targetIndex;
-    if (tokens[cursor].kind === TokenKind.String) {
-        targetPath = tokens[cursor].value;
-        cursor++;
-    }
+    if (isCreate) {
+        if (tokens[cursor].kind === TokenKind.String) {
+            targetPath = tokens[cursor].value;
+            cursor++;
+            const next = skipOptionalColumnList(tokens, cursor);
+            if (next === null) return;
+            cursor = next;
+        } else {
+            const identified = readQualifiedIdentifier(tokens, cursor);
+            if (identified === null) return;
+            cursor = identified;
 
-    const afterPreamble = skipExternalPreamble(tokens, cursor, targetIndex);
-    if (afterPreamble === null) return;
-    cursor = afterPreamble;
+            if (cursor < tokens.length && tokens[cursor].kind === TokenKind.String) {
+                // Optional [name] before the literal path (unload form).
+                targetPath = tokens[cursor].value;
+                cursor++;
+                const next = skipOptionalColumnList(tokens, cursor);
+                if (next === null) return;
+                cursor = next;
+            } else if (cursor < tokens.length && isWord(tokens[cursor], 'SAMEAS')) {
+                cursor++;
+                const sameAs = readQualifiedIdentifier(tokens, cursor);
+                if (sameAs === null) return;
+                cursor = sameAs;
+            } else {
+                const next = skipOptionalColumnList(tokens, cursor);
+                if (next === null) return;
+                cursor = next;
+            }
+        }
+    } else {
+        if (tokens[cursor].kind === TokenKind.String) {
+            targetPath = tokens[cursor].value;
+            cursor++;
+        } else {
+            const identified = readQualifiedIdentifier(tokens, cursor);
+            if (identified === null) return;
+            cursor = identified;
+            if (cursor < tokens.length && tokens[cursor].kind === TokenKind.String) {
+                // Optional name before the literal path (load form).
+                targetPath = tokens[cursor].value;
+                cursor++;
+            }
+            // A bare name is not a path literal and authorizes no path; it is
+            // kept for compatibility with existing statements.
+        }
+
+        const next = skipOptionalColumnList(tokens, cursor);
+        if (next === null) return;
+        cursor = next;
+    }
 
     if (cursor >= tokens.length || !isWord(tokens[cursor], 'USING')) return;
     if (cursor + 1 >= tokens.length || !isOther(tokens[cursor + 1], '(')) return;
@@ -323,32 +390,7 @@ function parseConstruct(
     if (targetPath !== null) paths.push(targetPath);
     paths.push(...options.dataObjects);
 
-    // Netezza's classic external-table syntax also allows DATAOBJECT('file')
-    // right after the USING (...) clause. Accept that literal too, up to the
-    // end of this construct.
-    for (let index = closeIndex + 1; index < tokens.length; index++) {
-        const token = tokens[index];
-        if (isOther(token, ';')) break;
-        if (
-            token.kind === TokenKind.Word &&
-            (isWord(token, 'SELECT') ||
-                isWord(token, 'FROM') ||
-                isWord(token, 'UNION') ||
-                isWord(token, 'INTERSECT') ||
-                isWord(token, 'MINUS') ||
-                isWord(token, 'EXCEPT'))
-        ) {
-            break;
-        }
-        if (token.kind === TokenKind.Word && isWord(token, 'DATAOBJECT')) {
-            const read = tryReadStringValue(tokens, index + 1, tokens.length);
-            if (read !== null) {
-                paths.push(read.value);
-                index = read.next - 1;
-            }
-        }
-    }
-
+    // Diagnostic logs are declared on either an import or an export construct.
     state.logDirectories.push(...options.logDirectories);
 }
 

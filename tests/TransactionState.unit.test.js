@@ -53,6 +53,12 @@ describe('splitStatements', () => {
         expect(statements[1].trim()).toBe('SELECT 2');
     });
 
+    test('nests block comments like the server', () => {
+        const statements = splitStatements('SELECT 1 /* outer /* inner; */ still outer; */; SELECT 2');
+        expect(statements).toHaveLength(2);
+        expect(statements[1].trim()).toBe('SELECT 2');
+    });
+
     test('ignores semicolons inside dollar-quoted bodies', () => {
         const statements = splitStatements('SELECT $$a;b$$; SELECT 2');
         expect(statements[1].trim()).toBe('SELECT 2');

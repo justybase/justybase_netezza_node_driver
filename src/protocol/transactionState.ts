@@ -120,8 +120,21 @@ export function splitStatements(sql: string): string[] {
 
         if (ch === '/' && sql[i + 1] === '*') {
             current += `${sql.slice(runStart, i)} `;
-            const commentEnd = sql.indexOf('*/', i + 2);
-            i = commentEnd === -1 ? sql.length : commentEnd + 2;
+            // Netezza/PostgreSQL block comments nest; the first `*/` only
+            // closes the innermost comment.
+            i += 2;
+            let depth = 1;
+            while (i < sql.length && depth > 0) {
+                if (sql[i] === '/' && sql[i + 1] === '*') {
+                    depth++;
+                    i += 2;
+                } else if (sql[i] === '*' && sql[i + 1] === '/') {
+                    depth--;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
             runStart = i;
             continue;
         }

@@ -64,7 +64,7 @@ fail-closed policy:
 | --- | --- |
 | Ordinary external-table load/unload files require `localDataDir` | Set `localDataDir` (object option or `?localDataDir=` query key) to the directory the driver may read and write. |
 | Transfers are authorized only by the SQL statement actually sent | The statement must name `EXTERNAL` with `REMOTESOURCE` and a literal path (`CREATE EXTERNAL TABLE '...'`, `FROM EXTERNAL '...'` or `DATAOBJECT('...')`) matching the server-named path in the right direction. |
-| Log files are always written inside `localDataDir` | A declared `LOGDIR` must match the server directory. Log names must be simple file names and log types `1`/`2`/`3`; existing logs get `.2`/`.3` suffixes instead of being overwritten. |
+| Log files are always written inside `localDataDir` | Logs are written only when the statement declares a matching `LOGDIR`; a log transfer without one is drained and ignored. Log names must be simple file names and log types `1`/`2`/`3`; existing logs get `.2`/`.3` suffixes instead of being overwritten. Each load/unload path may transfer once per statement, at most three log files are accepted, and an unload opened but never filled is removed. |
 | Refusals fault the connection | Catch `ExternalTableRefusedException` (SQLState `08006`), discard the connection and reconnect. |
 | `externalTableDirectory` is a deprecated alias; `externalTableLogDirectory` is ignored | Switch to `localDataDir` and remove the old log directory option. |
 | New kill switch | Set `externalTableTransfers: false` (or `?externalTableTransfers=false`) to refuse every transfer when the application does not use external tables. |
@@ -639,10 +639,12 @@ deprecated alias for `localDataDir`; `externalTableLogDirectory` is ignored.
 A server-requested transfer is accepted only when all of these hold:
 
 - The statement the client actually sent is fully parseable, names an
-  `EXTERNAL` table with `REMOTESOURCE`, and declares the server-named path as a
+  `EXTERNAL` table with `REMOTESOURCE`, declares the server-named path as a
   literal in the right direction (`CREATE EXTERNAL TABLE '...'` or
   `DATAOBJECT('...')` for unload, `FROM EXTERNAL '...'` or `DATAOBJECT('...')`
-  for load).
+  for load), and follows the external-table grammar directly up to
+  `USING (...)`. Arbitrary clauses between the target and `USING` do not
+  authorize a transfer.
 - The resolved path stays inside `localDataDir`. The target and directories
   between it and the root must not be symbolic links or reparse points (the
   configured root itself is not probed).
@@ -652,9 +654,17 @@ A server-requested transfer is accepted only when all of these hold:
   streams do not require `localDataDir` but still need a matching SQL literal.
 - Diagnostic logs accept only log types `1`/`2`/`3` (`.nzlog`/`.nzbad`/`.nzstats`)
   and a simple file name (no separators, colon, NUL or `..`). They are written
-  inside `localDataDir`, never at the server-supplied directory; a `LOGDIR`
-  declared in SQL must match the server directory when present, and existing
-  logs are preserved with `.2`/`.3` suffixes.
+  inside `localDataDir`, never at the server-supplied directory; the statement
+  must declare a `LOGDIR` matching the server directory, and existing logs are
+  preserved with `.2`/`.3` suffixes. A server log transfer for a statement
+  without `LOGDIR` is drained and ignored without writing a file or faulting
+  the connection.
+- Each declared load source and unload target may be transferred only once per
+  statement, an unload target may not be opened twice, at most three distinct
+  log files are accepted, server-supplied file names are length-bounded
+  (32768 bytes), and an unload opened but never completed is closed and its
+  newly created empty file removed at statement end, cancel, error and
+  connection close.
 
 A refusal throws `ExternalTableRefusedException` (SQLState `08006`) and faults
 the connection so it cannot be reused; reconnect instead. Setting

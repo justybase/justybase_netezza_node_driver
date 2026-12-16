@@ -49,6 +49,50 @@ function loadRequest(filename, blockSize = 4096) {
     ]);
 }
 
+function exportStartRequest(filename) {
+    const name = Buffer.from(filename, 'utf8');
+    return Buffer.concat([
+        Buffer.from('u'),
+        Buffer.alloc(4 + 10 + 16),
+        int32(name.length),
+        name,
+    ]);
+}
+
+function exportErrorResponse(message, object) {
+    const msg = Buffer.from(message, 'utf8');
+    const obj = Buffer.from(object, 'utf8');
+    const msgLen = Buffer.alloc(2);
+    msgLen.writeInt16BE(msg.length, 0);
+    const objLen = Buffer.alloc(2);
+    objLen.writeInt16BE(obj.length, 0);
+    return Buffer.concat([
+        Buffer.from('U'),
+        Buffer.alloc(8),
+        int32(2), // ExtabSock.ERROR
+        msgLen,
+        msg,
+        objLen,
+        obj,
+    ]);
+}
+
+function logTransfer(logDirectory, filename, logType, chunks = [Buffer.from('log data\n')]) {
+    const dir = Buffer.from(logDirectory, 'utf8');
+    const parts = [
+        Buffer.from('e'),
+        Buffer.alloc(4),
+        int32(dir.length + 1),
+        dir,
+        Buffer.from([0]),
+        Buffer.from(`${filename}\0`, 'utf8'),
+        int32(logType),
+    ];
+    for (const chunk of chunks) parts.push(int32(chunk.length), chunk);
+    parts.push(int32(0));
+    return Buffer.concat(parts);
+}
+
 class ExternalFakeServer {
     constructor(onQuery, options = {}) {
         this.onQuery = onQuery;
@@ -98,6 +142,7 @@ class ExternalFakeServer {
             closed: false,
             bytesAfterLoadRequest: 0,
             load: null,
+            ignoreClientAck: 0,
         };
         this.connections.push(state);
         this._sockets.add(socket);
@@ -119,6 +164,12 @@ class ExternalFakeServer {
             if (state.mode === 'load') {
                 this._processLoad(state);
                 return;
+            }
+            if (state.ignoreClientAck > 0) {
+                const take = Math.min(state.ignoreClientAck, state.buffer.length);
+                state.buffer = state.buffer.subarray(take);
+                state.ignoreClientAck -= take;
+                if (state.ignoreClientAck > 0) return;
             }
             if (state.buffer.length < 4) return;
             if (state.buffer[0] === 0x50) {
@@ -347,6 +398,150 @@ describe('external-table transfers over the wire', () => {
             await new Promise((resolve) => setTimeout(resolve, 20));
             expect(server.connections[0].bytesAfterLoadRequest).toBe(0);
             expect(server.connections[0].closed).toBe(true);
+        } finally {
+            await connection.close().catch(() => {});
+            await server.stop();
+            removeTree(root);
+        }
+    });
+
+    test('an unload request that never receives data leaves no file and releases its handle', async () => {
+        const root = newTempDir();
+        const file = path.join(root, 'never-filled.dat');
+        const sql =
+            `CREATE EXTERNAL TABLE '${file.replace(/'/g, "''")}' ` +
+            "USING (REMOTESOURCE 'jdbc') AS SELECT 1";
+        const exportStart = Buffer.concat([
+            Buffer.from('u'),
+            Buffer.alloc(4 + 10 + 16),
+            int32(Buffer.byteLength(file, 'utf8')),
+            Buffer.from(file, 'utf8'),
+        ]);
+        const server = await new ExternalFakeServer((query, state, srv) => {
+            if (query === sql) {
+                state.ignoreClientAck = 4;
+                srv.reply(state, Buffer.concat([exportStart, commandCompleteAndReady('CREATE EXTERNAL TABLE')]));
+            } else {
+                srv.reply(state, commandCompleteAndReady());
+            }
+        }).start();
+        const connection = new NzConnection(server.config({ localDataDir: root }));
+        connection.on('error', () => {});
+        try {
+            await connection.connect();
+            await connection.query(sql);
+            expect(fs.existsSync(file)).toBe(false);
+            // The file descriptor was closed: the path can be recreated and removed
+            // immediately after the statement (on Windows an open handle would block both).
+            fs.writeFileSync(file, 'closed');
+            fs.unlinkSync(file);
+            await connection.query('SELECT 1');
+        } finally {
+            await connection.close().catch(() => {});
+            await server.stop();
+            removeTree(root);
+        }
+    });
+
+    test('an unload error from the server removes the created file and faults the connection', async () => {
+        const root = newTempDir();
+        const file = path.join(root, 'failed-unload.dat');
+        const sql =
+            `CREATE EXTERNAL TABLE '${file.replace(/'/g, "''")}' ` +
+            "USING (REMOTESOURCE 'jdbc') AS SELECT 1";
+        const server = await new ExternalFakeServer((query, state, srv) => {
+            if (query === sql) {
+                state.ignoreClientAck = 4;
+                srv.reply(
+                    state,
+                    Buffer.concat([
+                        exportStartRequest(file),
+                        exportErrorResponse('synthetic unload failure', 'TARGET'),
+                    ])
+                );
+            } else {
+                srv.reply(state, commandCompleteAndReady());
+            }
+        }).start();
+        const connection = new NzConnection(server.config({ localDataDir: root }));
+        connection.on('error', () => {});
+        try {
+            await connection.connect();
+            await expect(connection.query(sql)).rejects.toThrow(
+                /Unload error: synthetic unload failure\. Object: TARGET/
+            );
+            expect(connection.protocolFaulted).toBe(true);
+            expect(fs.existsSync(file)).toBe(false);
+            expect(fs.readdirSync(root)).toEqual([]);
+            await expect(connection.query('SELECT 1')).rejects.toThrow(/protocol is invalid|reconnect/i);
+        } finally {
+            await connection.close().catch(() => {});
+            await server.stop();
+            removeTree(root);
+        }
+    });
+
+    test('a log transfer without declared LOGDIR is drained, ignored and keeps the connection usable', async () => {
+        const root = newTempDir();
+        const file = path.join(root, 'source.dat');
+        fs.writeFileSync(file, 'data');
+        const sql =
+            `INSERT INTO TARGET SELECT * FROM EXTERNAL '${file.replace(/'/g, "''")}' ` +
+            "USING (REMOTESOURCE 'jdbc')";
+        const server = await new ExternalFakeServer((query, state, srv) => {
+            if (query === sql) {
+                srv.reply(
+                    state,
+                    Buffer.concat([
+                        logTransfer('C:\\server\\opposite\\dir', 'job', 1, [Buffer.from('ignored')]),
+                        commandCompleteAndReady('INSERT 0 1'),
+                    ])
+                );
+            } else {
+                srv.reply(state, commandCompleteAndReady());
+            }
+        }).start();
+        const connection = new NzConnection(server.config({ localDataDir: root }));
+        connection.on('error', () => {});
+        try {
+            await connection.connect();
+            await connection.query(sql);
+            expect(connection.protocolFaulted).toBe(false);
+            expect(fs.readdirSync(root)).toEqual(['source.dat']);
+            await expect(connection.query('SELECT 1')).resolves.toBeDefined();
+            expect(connection.protocolFaulted).toBe(false);
+        } finally {
+            await connection.close().catch(() => {});
+            await server.stop();
+            removeTree(root);
+        }
+    });
+
+    test('a reader failure after an unload request removes the created file and closes the handle', async () => {
+        const root = newTempDir();
+        const file = path.join(root, 'reader-failed.dat');
+        const sql =
+            `CREATE EXTERNAL TABLE '${file.replace(/'/g, "''")}' ` +
+            "USING (REMOTESOURCE 'jdbc') AS SELECT 1";
+        const request = exportStartRequest(file);
+        const server = await new ExternalFakeServer((query, state, srv) => {
+            if (query === sql) {
+                state.ignoreClientAck = 4;
+                srv.reply(state, Buffer.concat([request, request]));
+            } else {
+                srv.reply(state, commandCompleteAndReady());
+            }
+        }).start();
+        const connection = new NzConnection(server.config({ localDataDir: root }));
+        connection.on('error', () => {});
+        try {
+            await connection.connect();
+            await expect(
+                connection.executeReader(connection.createCommand(sql))
+            ).rejects.toThrow(/already open for this statement/);
+            expect(fs.existsSync(file)).toBe(false);
+            fs.writeFileSync(file, 'closed');
+            fs.unlinkSync(file);
         } finally {
             await connection.close().catch(() => {});
             await server.stop();

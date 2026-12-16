@@ -64,12 +64,12 @@ describe('ExternalTableSql', () => {
         expect(analysis.matchesPath('C:\\data\\c.csv')).toBe(false);
     });
 
-    test('DATAOBJECT literal is accepted as a path for the construct direction', () => {
+    test('DATAOBJECT literal inside USING is accepted as a path for the construct direction', () => {
         const loadSql =
-            "SELECT * FROM EXTERNAL 'C:\\data\\a.csv' USING (REMOTESOURCE 'jdbc') " +
-            "DATAOBJECT('C:\\data\\b.csv')";
+            "SELECT * FROM EXTERNAL 'C:\\data\\a.csv' " +
+            "USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\b.csv'))";
         const unloadSql =
-            "CREATE EXTERNAL TABLE T USING (REMOTESOURCE 'jdbc') DATAOBJECT('C:\\data\\b.csv') AS SELECT 1";
+            "CREATE EXTERNAL TABLE T USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\b.csv')) AS SELECT 1";
 
         const load = ExternalTableSql.analyze(loadSql);
         expect(load.allowsTransfer).toBe(true);
@@ -82,38 +82,143 @@ describe('ExternalTableSql', () => {
         expect(unload.matchesUnloadPath('C:\\data\\b.csv')).toBe(true);
     });
 
+    test('DATAOBJECT outside the USING option list does not authorize a path', () => {
+        const trailing = ExternalTableSql.analyze(
+            "SELECT * FROM EXTERNAL 'C:\\data\\a.csv' USING (REMOTESOURCE 'jdbc') " +
+                "DATAOBJECT('C:\\data\\secret.dat')"
+        );
+        expect(trailing.allowsTransfer).toBe(true);
+        expect(trailing.matchesLoadPath('C:\\data\\a.csv')).toBe(true);
+        expect(trailing.matchesLoadPath('C:\\data\\secret.dat')).toBe(false);
+        expect(trailing.matchesPath('C:\\data\\secret.dat')).toBe(false);
+
+        const inSelect = ExternalTableSql.analyze(
+            "SELECT dataobject('C:\\data\\secret.dat') FROM EXTERNAL 'C:\\data\\a.csv' " +
+                "USING (REMOTESOURCE 'jdbc')"
+        );
+        expect(inSelect.matchesPath('C:\\data\\secret.dat')).toBe(false);
+        expect(inSelect.matchesLoadPath('C:\\data\\a.csv')).toBe(true);
+    });
+
     test('create external table identifier target with DATAOBJECT', () => {
         const analysis = ExternalTableSql.analyze(
-            "CREATE EXTERNAL TABLE JUST_DATA.ADMIN.EXT (ID INT) USING (REMOTESOURCE 'jdbc' DELIMITER '|') " +
-                "DATAOBJECT('C:\\data\\out.dat') AS SELECT 1"
+            "CREATE EXTERNAL TABLE JUST_DATA.ADMIN.EXT (ID INT) USING (REMOTESOURCE 'jdbc' DELIMITER '|' " +
+                "DATAOBJECT('C:\\data\\out.dat')) AS SELECT 1"
         );
         expect(analysis.allowsTransfer).toBe(true);
         expect(analysis.matchesUnloadPath('C:\\data\\out.dat')).toBe(true);
+        expect(analysis.matchesLoadPath('C:\\data\\out.dat')).toBe(false);
     });
 
     test('quoted identifier target is accepted', () => {
         const analysis = ExternalTableSql.analyze(
-            'CREATE EXTERNAL TABLE "My Ext" (ID INT) USING (REMOTESOURCE \'jdbc\') ' +
-                "DATAOBJECT('C:\\data\\out.dat') AS SELECT 1"
+            'CREATE EXTERNAL TABLE "My Ext" (ID INT) USING (REMOTESOURCE \'jdbc\' ' +
+                "DATAOBJECT('C:\\data\\out.dat')) AS SELECT 1"
         );
         expect(analysis.allowsTransfer).toBe(true);
         expect(analysis.matchesUnloadPath('C:\\data\\out.dat')).toBe(true);
     });
 
-    test('LOGDIR is matched when declared and unrestricted when absent', () => {
-        const withLogDir =
+    test.each([
+        [
+            "CREATE EXTERNAL TABLE demo_ext SAMEAS emp USING (REMOTESOURCE 'jdbc' DATAOBJECT('/tmp/demo.out') DELIMITER '|')",
+        ],
+        [
+            "CREATE EXTERNAL TABLE schema.demo_ext (ID INT, VAL VARCHAR(20)) USING (REMOTESOURCE 'jdbc' DATAOBJECT('/tmp/demo.out'))",
+        ],
+        [
+            'CREATE EXTERNAL TABLE "S"."T" SAMEAS "EMP" USING (DATAOBJECT(\'/tmp/demo.out\') REMOTESOURCE \'jdbc\')',
+        ],
+        ["CREATE EXTERNAL TABLE export_name '/tmp/demo.out' USING (REMOTESOURCE 'jdbc') AS SELECT 1"],
+        [
+            "CREATE EXTERNAL TABLE db.schema.demo_ext (ID INT) USING (DATAOBJECT('/tmp/demo.out') REMOTESOURCE 'jdbc')",
+        ],
+    ])('CREATE EXTERNAL TABLE identifier and SAMEAS forms are supported: %s', (sql) => {
+        const analysis = ExternalTableSql.analyze(sql);
+        expect(analysis.allowsTransfer).toBe(true);
+        expect(analysis.matchesUnloadPath('/tmp/demo.out')).toBe(true);
+        expect(analysis.matchesLoadPath('/tmp/demo.out')).toBe(false);
+    });
+
+    test('FROM EXTERNAL with an optional name before the literal is supported', () => {
+        const analysis = ExternalTableSql.analyze(
+            "SELECT * FROM EXTERNAL src_name '/tmp/in.csv' " +
+                "USING (REMOTESOURCE 'jdbc' LOGDIR '/tmp/logs')"
+        );
+        expect(analysis.allowsTransfer).toBe(true);
+        expect(analysis.matchesLoadPath('/tmp/in.csv')).toBe(true);
+        expect(analysis.matchesUnloadPath('/tmp/in.csv')).toBe(false);
+        expect(analysis.matchesLogDirectory('/tmp/logs')).toBe(true);
+        expect(analysis.hasDeclaredLogDirectory).toBe(true);
+    });
+
+    test.each([
+        [
+            "CREATE EXTERNAL TABLE t AS SELECT a FROM x JOIN y USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\secret.dat'))",
+        ],
+        ["CREATE EXTERNAL TABLE t extra USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\secret.dat'))"],
+        ["CREATE EXTERNAL TABLE t SAMEAS USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\secret.dat'))"],
+        [
+            "CREATE EXTERNAL TABLE t SAMEAS emp extra USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\secret.dat'))",
+        ],
+        ["CREATE EXTERNAL TABLE t.x. USING (REMOTESOURCE 'jdbc' DATAOBJECT('C:\\data\\secret.dat'))"],
+    ])('malformed CREATE EXTERNAL TABLE preamble does not authorize paths: %s', (sql) => {
+        const analysis = ExternalTableSql.analyze(sql);
+        expect(analysis.allowsTransfer).toBe(false);
+        expect(analysis.matchesUnloadPath('C:\\data\\secret.dat')).toBe(false);
+        expect(analysis.matchesPath('C:\\data\\secret.dat')).toBe(false);
+    });
+
+    test('LOGDIR is matched only when declared on either construct', () => {
+        const exportWithLogDir =
             "CREATE EXTERNAL TABLE 'C:\\data\\target.dat' " +
             "USING (REMOTESOURCE 'jdbc' LOGDIR 'C:\\data\\logs') AS SELECT 1";
-        const withoutLogDir = "CREATE EXTERNAL TABLE 'C:\\data\\target.dat' USING (REMOTESOURCE 'jdbc') AS SELECT 1";
+        const importWithLogDir =
+            "INSERT INTO TARGET SELECT * FROM EXTERNAL 'C:\\data\\source.csv' " +
+            "USING (REMOTESOURCE 'jdbc' LOGDIR 'C:\\data\\logs')";
+        const importWithoutLogDir =
+            "INSERT INTO TARGET SELECT * FROM EXTERNAL 'C:\\data\\source.csv' USING (REMOTESOURCE 'jdbc')";
+        const exportWithoutLogDir =
+            "CREATE EXTERNAL TABLE 'C:\\data\\target.dat' USING (REMOTESOURCE 'jdbc') AS SELECT 1";
 
-        const declared = ExternalTableSql.analyze(withLogDir);
-        const undeclared = ExternalTableSql.analyze(withoutLogDir);
+        const exported = ExternalTableSql.analyze(exportWithLogDir);
+        const imported = ExternalTableSql.analyze(importWithLogDir);
+        const undeclaredImport = ExternalTableSql.analyze(importWithoutLogDir);
+        const undeclaredExport = ExternalTableSql.analyze(exportWithoutLogDir);
 
-        expect(declared.allowsTransfer).toBe(true);
-        expect(declared.matchesLogDirectory('C:\\data\\logs')).toBe(true);
-        expect(declared.matchesLogDirectory('C:\\data\\other')).toBe(false);
-        expect(undeclared.allowsTransfer).toBe(true);
-        expect(undeclared.matchesLogDirectory('C:\\anything\\at\\all')).toBe(true);
+        expect(exported.allowsTransfer).toBe(true);
+        expect(exported.matchesLogDirectory('C:\\data\\logs')).toBe(true);
+        expect(exported.matchesLogDirectory('C:\\data\\other')).toBe(false);
+        expect(imported.allowsTransfer).toBe(true);
+        expect(imported.matchesLogDirectory('C:\\data\\logs')).toBe(true);
+        expect(imported.matchesLogDirectory('C:\\data\\other')).toBe(false);
+        expect(undeclaredImport.allowsTransfer).toBe(true);
+        expect(undeclaredImport.matchesLogDirectory('C:\\data\\logs')).toBe(false);
+        expect(undeclaredImport.matchesLogDirectory(null)).toBe(false);
+        expect(undeclaredImport.hasDeclaredLogDirectory).toBe(false);
+        expect(undeclaredExport.allowsTransfer).toBe(true);
+        expect(undeclaredExport.matchesLogDirectory('C:\\data\\logs')).toBe(false);
+        expect(undeclaredExport.hasDeclaredLogDirectory).toBe(false);
+        expect(exported.hasDeclaredLogDirectory).toBe(true);
+        expect(imported.hasDeclaredLogDirectory).toBe(true);
+    });
+
+    test.each([
+        ["SELECT * FROM T WHERE external = 'C:\\data\\secret.dat' AND remotesource = 1"],
+        ["SELECT dataobject('C:\\data\\secret.dat') FROM T WHERE external = 'x' AND remotesource = 'y'"],
+    ])('keywords in WHERE or DATAOBJECT outside an external construct do not authorize a path: %s', (sql) => {
+        const analysis = ExternalTableSql.analyze(sql);
+        expect(analysis.allowsTransfer).toBe(false);
+        expect(analysis.matchesPath('C:\\data\\secret.dat')).toBe(false);
+    });
+
+    test('nested block comments hide external-table text inside them', () => {
+        const analysis = ExternalTableSql.analyze(
+            "SELECT 1 /* outer /* inner */ FROM EXTERNAL 'C:\\data\\a.csv' USING (REMOTESOURCE 'jdbc') */"
+        );
+        expect(analysis.allowsTransfer).toBe(false);
+        expect(analysis.matchesPath('C:\\data\\a.csv')).toBe(false);
+        expect(analysis.matchesLogDirectory('C:\\logs')).toBe(false);
     });
 
     test('LOGDIR accepts bare and equals forms', () => {

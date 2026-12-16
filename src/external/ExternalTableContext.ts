@@ -22,6 +22,11 @@ function effectiveLocalDataDir(options: ExternalTableOptionSource): string | und
  * the kill switch and localDataDir come from the connection options.
  */
 export class ExternalTableContext {
+    private readonly _usedLoadIndexes = new Set<number>();
+    private readonly _usedUnloadIndexes = new Set<number>();
+    private readonly _usedLogTransfers = new Set<string>();
+    private _logTransferCount = 0;
+
     private constructor(
         private readonly _analysis: ExternalTableSqlAnalysis,
         private readonly _localDataDir: string | undefined,
@@ -60,19 +65,32 @@ export class ExternalTableContext {
     }
 
     requireLoadPath(serverPath: string): void {
-        if (!this._analysis.matchesLoadPath(serverPath)) {
+        const index = this._analysis.matchLoadPathIndex(serverPath);
+        if (index < 0) {
             throw this.refuse(
                 `the server named '${serverPath}', which the current statement did not name as a load source`
             );
         }
+        if (this._usedLoadIndexes.has(index)) {
+            throw this.refuse(`the current statement already transferred the load source '${serverPath}'`);
+        }
+        this._usedLoadIndexes.add(index);
     }
 
-    requireUnloadPath(serverPath: string): void {
-        if (!this._analysis.matchesUnloadPath(serverPath)) {
+    requireUnloadPath(serverPath: string, unloadOpen = false): void {
+        const index = this._analysis.matchUnloadPathIndex(serverPath);
+        if (index < 0) {
             throw this.refuse(
                 `the server named '${serverPath}', which the current statement did not name as an unload target`
             );
         }
+        if (unloadOpen) {
+            throw this.refuse('an unload target is already open for this statement');
+        }
+        if (this._usedUnloadIndexes.has(index)) {
+            throw this.refuse(`the current statement already unloaded to '${serverPath}'`);
+        }
+        this._usedUnloadIndexes.add(index);
     }
 
     requireLogDirectory(serverLogDirectory: string): void {
@@ -81,6 +99,19 @@ export class ExternalTableContext {
                 `the server named log directory '${serverLogDirectory}', which the current statement did not declare in LOGDIR`
             );
         }
+    }
+
+    claimLogTransfer(filename: string, logType: number): void {
+        if (this._logTransferCount >= 3) {
+            throw this.refuse('the current statement already received the maximum of 3 log file transfers');
+        }
+        const rawKey = `${logType}:${filename}`;
+        const key = process.platform === 'win32' ? rawKey.toLowerCase() : rawKey;
+        if (this._usedLogTransfers.has(key)) {
+            throw this.refuse(`the server repeated the log file transfer '${filename}' (type ${logType})`);
+        }
+        this._usedLogTransfers.add(key);
+        this._logTransferCount++;
     }
 
     refuse(detail: string): ExternalTableRefusedException {

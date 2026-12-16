@@ -10,6 +10,7 @@ import { ExternalTableRefusedException } from '../errors/ExternalTableRefusedExc
 import createDebug from 'debug';
 
 const debug = createDebug('nz:external');
+const MAX_SERVER_FILE_NAME_BYTES = 32 * 1024;
 
 /**
  * IO facade so ExternalTableHandler does not import NzConnection (avoids cycles).
@@ -187,11 +188,67 @@ function validateLogFileName(fileName: string): void {
 
 export class ExternalTableHandler {
     private _unloadRequestSeen = false;
+    private _pendingCreatedPath: string | null = null;
+    private _cleanupPromise: Promise<void> | null = null;
 
     constructor(
         private readonly _io: ExternalTableIO,
         private readonly _context: ExternalTableContext = ExternalTableContext.denyAll()
     ) {}
+
+    async cleanupPendingExport(): Promise<void> {
+        if (this._cleanupPromise) return this._cleanupPromise;
+        this._cleanupPromise = this._performCleanupPendingExport();
+        try {
+            await this._cleanupPromise;
+        } finally {
+            this._cleanupPromise = null;
+        }
+    }
+
+    private async _performCleanupPendingExport(): Promise<void> {
+        const stream = this._io.getExportStream();
+        const created = this._pendingCreatedPath;
+        this._pendingCreatedPath = null;
+        this._unloadRequestSeen = false;
+        this._io.setExportStream(null);
+        await this._closeExportStream(stream);
+        if (created) {
+            try {
+                if (fs.existsSync(created) && !isLinkOrReparsePoint(created)) {
+                    fs.unlinkSync(created);
+                }
+            } catch (err) {
+                debug('Failed to remove created unload file:', err);
+            }
+        }
+    }
+
+    private async _closeExportStream(stream: fs.WriteStream | null): Promise<void> {
+        if (!stream) return;
+        let closed: Promise<void> | null = null;
+        if (stream instanceof fs.WriteStream && !stream.closed) {
+            closed = once(stream, 'close').then(() => undefined);
+        }
+        try {
+            if (!stream.closed) stream.destroy();
+        } catch {
+            // best effort on a dying stream
+        }
+        if (closed) {
+            let timer: NodeJS.Timeout | undefined;
+            try {
+                await Promise.race([
+                    closed,
+                    new Promise<void>((resolve) => {
+                        timer = setTimeout(resolve, 2000);
+                    }),
+                ]);
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        }
+    }
 
     private _assertPermitted(): void {
         if (!this._context.permitsTransfers()) {
@@ -204,6 +261,11 @@ export class ExternalTableHandler {
         while (true) {
             const byte = (await this._io.readBytes(1))[0];
             if (byte === 0) break;
+            if (bytes.length >= MAX_SERVER_FILE_NAME_BYTES) {
+                throw this._context.refuse(
+                    `the server supplied a file name longer than ${MAX_SERVER_FILE_NAME_BYTES} bytes`
+                );
+            }
             bytes.push(byte);
         }
         return Buffer.from(bytes).toString('utf8');
@@ -234,12 +296,22 @@ export class ExternalTableHandler {
         const filename = await this._readCString();
         const logType = PGUtil.readInt32(await this._io.readBytes(4));
 
+        if (!this._context.analysis.hasDeclaredLogDirectory) {
+            // No LOGDIR was declared by the user: drain and ignore the server's
+            // log file without writing anything locally and without faulting
+            // the connection.
+            debug('Ignoring server log file transfer for %s: the statement did not declare LOGDIR', logDirectory);
+            await this._drainLogPayload();
+            return;
+        }
+
         this._context.requireLogDirectory(logDirectory);
         await this.saveLog(filename, logType);
     }
 
     async saveLog(filename: string, logType: number): Promise<void> {
         this._assertPermitted();
+        validateLogFileName(filename);
         let extension: string;
         if (logType === 1) {
             extension = '.nzlog';
@@ -250,7 +322,7 @@ export class ExternalTableHandler {
         } else {
             throw this._context.refuse(`unknown external-table log type ${logType}`);
         }
-        validateLogFileName(filename);
+        this._context.claimLogTransfer(filename, logType);
 
         const localDataDir = this._context.localDataDir;
         if (localDataDir === undefined || localDataDir.trim() === '') {
@@ -344,8 +416,11 @@ export class ExternalTableHandler {
             'externalTableExportFilename',
             { allowZero: false }
         );
+        if (len > MAX_SERVER_FILE_NAME_BYTES) {
+            throw this._context.refuse(`the server named an overlong unload target (${len} bytes)`);
+        }
         const filename = (await this._io.readBytes(len)).toString('utf8');
-        this._context.requireUnloadPath(filename);
+        this._context.requireUnloadPath(filename, this._unloadRequestSeen);
         if (this._io.hasImportStream(filename)) {
             throw this._context.refuse(`a virtual import stream cannot be used as an export target: '${filename}'`);
         }
@@ -354,13 +429,18 @@ export class ExternalTableHandler {
         debug('ExternalTable Export Start. File:', resolved);
 
         this._unloadRequestSeen = false;
+        this._pendingCreatedPath = null;
+        const existed = pipe || fs.existsSync(resolved);
+        let fd: number | null = null;
         try {
-            const fd = fs.openSync(resolved, 'w');
+            fd = fs.openSync(resolved, 'w');
+            if (!pipe && !existed) this._pendingCreatedPath = resolved;
             const exportStream = fs.createWriteStream(resolved, { fd, autoClose: true });
+            fd = null;
             this._io.setExportStream(exportStream);
             exportStream.on('error', (err: Error) => {
                 exportStream.destroy();
-                this._io.setExportStream(null);
+                if (this._io.getExportStream() === exportStream) this._io.setExportStream(null);
                 debug('Export Stream Error:', err);
             });
             const buf = Buffer.alloc(4);
@@ -368,8 +448,15 @@ export class ExternalTableHandler {
             this._unloadRequestSeen = true;
             if (pipe) debug('Exporting to named pipe:', resolved);
         } catch (e) {
+            if (fd !== null) {
+                try {
+                    fs.closeSync(fd);
+                } catch {
+                    // ignore
+                }
+            }
             debug('Error opening export file:', e);
-            this._unloadRequestSeen = false;
+            await this.cleanupPendingExport();
             const buf = Buffer.alloc(4);
             PGUtil.writeInt32(buf, 1, 0);
             await this._io.write(buf);
@@ -401,6 +488,19 @@ export class ExternalTableHandler {
         } finally {
             if (timeout) clearTimeout(timeout);
         }
+        if (writeStream instanceof fs.WriteStream && !writeStream.closed) {
+            let closeTimeout: NodeJS.Timeout | undefined;
+            try {
+                await Promise.race([
+                    once(writeStream, 'close').then(() => undefined),
+                    new Promise<void>((resolve) => {
+                        closeTimeout = setTimeout(resolve, 2000);
+                    }),
+                ]);
+            } finally {
+                if (closeTimeout) clearTimeout(closeTimeout);
+            }
+        }
     }
 
     async handleExportData(): Promise<void> {
@@ -415,18 +515,28 @@ export class ExternalTableHandler {
         debug('Skipped 4 (2):', skip2.toString('hex'));
 
         const exportStream = this._io.getExportStream();
+        let completed = false;
         try {
-            await this._consumeData(exportStream);
+            completed = await this._consumeData(exportStream);
         } finally {
             this._unloadRequestSeen = false;
-            if (exportStream && !exportStream.closed) {
-                exportStream.destroy();
-            }
+            const created = completed ? null : this._pendingCreatedPath;
+            this._pendingCreatedPath = null;
             this._io.setExportStream(null);
+            await this._closeExportStream(exportStream);
+            if (created) {
+                try {
+                    if (fs.existsSync(created) && !isLinkOrReparsePoint(created)) {
+                        fs.unlinkSync(created);
+                    }
+                } catch (err) {
+                    debug('Failed to remove failed unload file:', err);
+                }
+            }
         }
     }
 
-    private async _consumeData(writeStream: fs.WriteStream | null): Promise<void> {
+    private async _consumeData(writeStream: fs.WriteStream | null): Promise<boolean> {
         debug('Entering Consume Loop');
         while (true) {
             debug('Reading status...');
@@ -449,20 +559,23 @@ export class ExternalTableHandler {
                 if (writeStream) {
                     await this._finishExportStream(writeStream);
                 }
-                return;
+                return true;
             } else if (status === ExtabSock.ERROR) {
-                const len = validateProtocolLength(
+                const msgLen = validateProtocolLength(
                     PGUtil.readInt16(await this._io.readBytes(2)),
                     'externalTableErrorMessage'
                 );
-                const msg = (await this._io.readBytes(len)).toString('utf8');
-                debug('ExternalTable Data Error:', msg);
-                if (writeStream) writeStream.end();
-                return;
+                const msg = (await this._io.readBytes(msgLen)).toString('utf8');
+                const objLen = validateProtocolLength(
+                    PGUtil.readInt16(await this._io.readBytes(2)),
+                    'externalTableErrorObject'
+                );
+                const obj = (await this._io.readBytes(objLen)).toString('utf8');
+                debug('ExternalTable Data Error:', msg, obj);
+                throw new Error(`Unload error: ${msg}. Object: ${obj}`);
             } else {
                 debug('Unknown ExtTab Status:', status);
-                if (writeStream) writeStream.end();
-                return;
+                throw new Error(`Unknown unload status code: ${status}`);
             }
         }
     }

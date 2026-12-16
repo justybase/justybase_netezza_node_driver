@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.1] - 2026-12-16
+
+### Security
+- External-table statement parsing is stricter: `CREATE EXTERNAL TABLE` and
+  `FROM EXTERNAL` constructs must follow the external-table grammar directly
+  (target, optional name/column list/`SAMEAS`, then `USING (...)` with
+  `REMOTESOURCE`). Arbitrary clauses between the target and `USING` no longer
+  authorize a transfer. Unterminated statements and constructs fail closed;
+  nested block comments are handled consistently in parameter scanning,
+  statement splitting and the external-table classifier.
+- Direction is bound to the construct, each declared load/unload path may be
+  requested once per statement, and server-supplied file names are
+  length-bounded (32768 bytes). Log transfers require a declared matching
+  `LOGDIR` with a simple name and type `1`/`2`/`3`, unique `(name, type)` pairs,
+  and at most three log files per statement. Logs are always written inside
+  `localDataDir` and existing files are preserved with `.2`/`.3` suffixes. A
+  log transfer for a statement without `LOGDIR` is drained and ignored without
+  writing a file and without faulting the connection.
+- Unload files opened but never filled/aborted are closed and their newly
+  created files removed on server error, cancel, reader failure, next
+  statement, statement end and connection close. An unload error status now
+  reports the server message (`Unload error: ...`) and faults the connection.
+
 ## [5.0.0] - 2026-12-16
 
 ### Security
@@ -624,6 +647,7 @@ const str = reader.getString(0); // Recommended
 - Supports CommonJS module format
 - Includes debug logging support via `debug` package
 
+[5.0.1]: https://github.com/justybase/justybase_netezza_node_driver/compare/v5.0.0...v5.0.1
 [5.0.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v4.0.1...v5.0.0
 [4.0.1]: https://github.com/justybase/justybase_netezza_node_driver/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/justybase/justybase_netezza_node_driver/compare/v3.5.0...v4.0.0

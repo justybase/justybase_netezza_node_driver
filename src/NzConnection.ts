@@ -185,7 +185,8 @@ export interface NzConnectionConfig {
     /**
      * Deprecated and ignored. Log files are always written inside
      * {@link localDataDir}; the server-supplied LOGDIR is only used for an
-     * exact-match check when the statement declares one.
+     * exact-match check when the statement declares one. A log transfer for a
+     * statement without a declared LOGDIR is drained and ignored.
      */
     externalTableLogDirectory?: string;
     /**
@@ -355,6 +356,7 @@ class NzConnection extends EventEmitter {
      */
     private _activeExecution: Promise<unknown> | null = null;
     private _exportStream: WriteStream | null = null;
+    private _activeExternalHandler: ExternalTableHandler | null = null;
     private _currentExternal: ExternalTableContext = ExternalTableContext.denyAll();
     private readonly _decoder: RowDecoder;
     private _metadata: NzMetadata | null = null;
@@ -501,24 +503,37 @@ class NzConnection extends EventEmitter {
         this._batchRowCacheIndex = 0;
         this._activeExecution = null;
         this._currentExternal = ExternalTableContext.denyAll();
+        this._activeExternalHandler = null;
+        this._exportStream = null;
         this._intBufStart = 0;
         this._intBufEnd = 0;
         this._decoder.reset();
     }
 
+    private async _cleanupActiveExternal(): Promise<void> {
+        const handler = this._activeExternalHandler;
+        if (!handler) return;
+        try {
+            await handler.cleanupPendingExport();
+        } catch (err) {
+            debug('Error cleaning up external-table export:', err);
+        } finally {
+            if (this._activeExternalHandler === handler) this._activeExternalHandler = null;
+        }
+    }
+
     async connect(): Promise<void> {
+        if (!this.config.host) throw new Error('Host is required');
+        if (this._connected) throw new Error('Connection is already open');
+        // A new socket means a new protocol stream: none of the previous
+        // session's state survives. Without this reset a protocol fault, an
+        // abandoned execution or half-read frame left the instance
+        // permanently unusable ("Connection protocol is invalid; reconnect
+        // is required" on every later command), because `_protocolFaulted`
+        // and the buffer cursors were only ever cleared by the constructor.
+        await this._cleanupActiveExternal();
+        this._resetSessionState();
         return new Promise((resolve, reject) => {
-            if (!this.config.host) return reject(new Error('Host is required'));
-            if (this._connected) return reject(new Error('Connection is already open'));
-
-            // A new socket means a new protocol stream: none of the previous
-            // session's state survives. Without this reset a protocol fault, an
-            // abandoned execution or half-read frame left the instance
-            // permanently unusable ("Connection protocol is invalid; reconnect
-            // is required" on every later command), because `_protocolFaulted`
-            // and the buffer cursors were only ever cleared by the constructor.
-            this._resetSessionState();
-
             let connectionTimedOut = false;
             let connectionTimer: NodeJS.Timeout | undefined;
 
@@ -705,6 +720,8 @@ class NzConnection extends EventEmitter {
         // The backend session ends with this socket, so its transaction state
         // must not survive into a later reconnect on the same instance.
         this._inTransaction = false;
+        await this._cleanupActiveExternal();
+        this._currentExternal = ExternalTableContext.denyAll();
         if (!this._socket || this._socket.destroyed) {
             await this._waitForActiveExecution();
             this._connected = false;
@@ -1477,6 +1494,7 @@ class NzConnection extends EventEmitter {
             debug('Executing:', command.commandText);
             await this._ensureProtocolSynced(command.commandText);
             this._assertCanExecute();
+            await this._cleanupActiveExternal();
             sentQuery = this._preExecution(command);
 
             let error: Error | null = null;
@@ -1593,6 +1611,7 @@ class NzConnection extends EventEmitter {
             debug('Executing Reader:', command.commandText);
             await this._ensureProtocolSynced(command.commandText);
             this._assertCanExecute();
+            await this._cleanupActiveExternal();
             sentQuery = this._preExecution(command);
 
             const generator = this._responseGenerator(command);
@@ -1718,6 +1737,7 @@ class NzConnection extends EventEmitter {
         // actually sent; per-command state such as an unload request cannot
         // leak into another answer.
         const external = new ExternalTableHandler(this._createExternalTableIO(), this._currentExternal);
+        this._activeExternalHandler = external;
         // Protocol faults are recorded here rather than in a `yield*` wrapper:
         // delegation adds a promise hop to every yielded row.
         try {
@@ -1751,6 +1771,7 @@ class NzConnection extends EventEmitter {
 
                 if (type === 'x'.charCodeAt(0)) {
                     await this._skipBytes(4);
+                    await external.cleanupPendingExport();
                     debug('Error operation cancel (Ext Tbl)');
                     continue;
                 }
@@ -1838,6 +1859,7 @@ class NzConnection extends EventEmitter {
 
                 if (type === BackendMessageCode.ReadyForQuery) {
                     completed = true;
+                    await external.cleanupPendingExport();
                     this._currentExternal = ExternalTableContext.denyAll();
                     this._shrinkReadBuffer();
                     this._diag.generatorYields++;
@@ -1847,6 +1869,7 @@ class NzConnection extends EventEmitter {
 
                 if (type === BackendMessageCode.ReadyForQueryAlt) {
                     completed = true;
+                    await external.cleanupPendingExport();
                     this._currentExternal = ExternalTableContext.denyAll();
                     this._shrinkReadBuffer();
                     continue;
@@ -1936,6 +1959,13 @@ class NzConnection extends EventEmitter {
                 this._markProtocolFault();
             }
             throw err;
+        } finally {
+            try {
+                await external.cleanupPendingExport();
+            } catch (err) {
+                debug('Error cleaning up external-table export:', err);
+            }
+            if (this._activeExternalHandler === external) this._activeExternalHandler = null;
         }
     }
 }
